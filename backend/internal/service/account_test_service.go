@@ -3367,6 +3367,13 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 			}
 		}
 	}
+	// 独立模型测试只收集正文与终态，避免大量细粒度事件的 JSON 封装占用输出限额。
+	if isAccountModelTest(c) {
+		if recorder := accountModelTestOptionsFromContext(c.Request.Context()).recorder; recorder != nil {
+			recorder.record(event)
+			return
+		}
+	}
 	eventJSON, _ := json.Marshal(event)
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", eventJSON); err != nil {
 		log.Printf("failed to write SSE event: %v", err)

@@ -76,6 +76,43 @@ func TestAccountModelTestPromptAndEffort(t *testing.T) {
 	}
 }
 
+// TestAccountModelTestUltraNativePayload 验证兼容通道原样发送用户指定模型及 Ultra，不替换为较低推理档位。
+func TestAccountModelTestUltraNativePayload(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, protocol, stream, effortPath string
+		oauth, chat                                  bool
+	}{
+		{"responses", PlatformOpenAI, "", modelTestResponsesOK, "reasoning.effort", false, false},
+		{"oauth", PlatformOpenAI, "", modelTestResponsesOK, "reasoning.effort", true, false},
+		{"chat", PlatformOpenAI, "", modelTestChatOK, "reasoning_effort", false, true},
+		{"grok-responses", PlatformGrok, "", modelTestResponsesOK, "reasoning.effort", false, false},
+		{"provider-responses", PlatformDeepseek, APIProtocolResponses, modelTestResponsesOK, "reasoning.effort", false, false},
+		{"provider-adaptive-chat", PlatformDeepseek, APIProtocolAdaptive, modelTestChatOK, "reasoning_effort", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := modelTestAccount(tc.platform)
+			if tc.oauth {
+				account.Type = AccountTypeOAuth
+				account.Credentials["access_token"] = "local-oauth-token"
+			}
+			if tc.chat {
+				account.Extra[openai_compat.ExtraKeyResponsesSupported] = false
+			}
+			if tc.protocol != "" {
+				account.Credentials["api_protocol"] = tc.protocol
+			}
+			svc, upstream, _ := modelTestFixture(account, tc.stream)
+			result, err := svc.RunModelTestBackground(context.Background(), account.ID, "gpt-6-astra", "ultra-test-prompt", "ultra")
+			require.NoError(t, err)
+			require.Equal(t, "success", result.Status, result.ErrorMessage)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "gpt-6-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, "ultra", gjson.GetBytes(upstream.lastBody, tc.effortPath).String())
+			require.Contains(t, string(upstream.lastBody), "ultra-test-prompt")
+		})
+	}
+}
+
 // TestAccountModelTestTerminalAndPartialAnswer 覆盖完成、截断、空答复及协议拒绝的区别。
 func TestAccountModelTestTerminalAndPartialAnswer(t *testing.T) {
 	for _, tc := range []struct {
@@ -126,9 +163,11 @@ func TestAccountModelTestChatRequiresSuccessfulFinish(t *testing.T) {
 func TestAccountModelTestRejectsUnsupportedEffort(t *testing.T) {
 	for _, tc := range []struct{ platform, model, effort string }{
 		{PlatformAnthropic, "claude-sonnet-4-6", "none"},
+		{PlatformAnthropic, "claude-sonnet-4-6", "ultra"},
 		{PlatformGemini, "gemini-2.5-flash", "high"},
 		{PlatformGemini, "gemini-3.1-pro", "xhigh"},
 		{PlatformGemini, "gemini-3.1-pro", "minimal"},
+		{PlatformGemini, "gemini-3.1-pro", "ultra"},
 		{PlatformOpenAI, "gpt-5.4", "invented"},
 	} {
 		t.Run(tc.model+tc.effort, func(t *testing.T) {
@@ -138,6 +177,30 @@ func TestAccountModelTestRejectsUnsupportedEffort(t *testing.T) {
 			require.Equal(t, "failed", result.Status)
 			require.Empty(t, upstream.requests)
 			require.Contains(t, result.ErrorMessage, "reasoning_effort")
+		})
+	}
+}
+
+// TestAccountModelTestUltraTranslatedProtocolsReject 验证转译协议不会将 Ultra 转换成其他档位或预算。
+func TestAccountModelTestUltraTranslatedProtocolsReject(t *testing.T) {
+	for _, tc := range []struct{ platform, kind, model string }{
+		{PlatformAnthropic, AccountTypeBedrock, "claude-sonnet-4-6"},
+		{PlatformAntigravity, AccountTypeUpstream, "gemini-3.1-pro"},
+		{PlatformAntigravity, AccountTypeUpstream, "claude-sonnet-4-6"},
+	} {
+		t.Run(tc.platform+"/"+tc.model, func(t *testing.T) {
+			account := modelTestAccount(tc.platform)
+			account.Type = tc.kind
+			account.Credentials["auth_mode"] = "apikey"
+			account.Credentials["region"] = "us-east-1"
+			account.Credentials["project_id"] = "local-project"
+			account.Credentials["model_mapping"] = map[string]any{tc.model: tc.model}
+			svc, upstream, _ := modelTestFixture(account, "")
+			result, err := svc.RunModelTestBackground(context.Background(), account.ID, tc.model, "prompt", "ultra")
+			require.NoError(t, err)
+			require.Equal(t, "failed", result.Status)
+			require.Contains(t, result.ErrorMessage, "reasoning_effort")
+			require.Empty(t, upstream.requests)
 		})
 	}
 }
@@ -214,29 +277,26 @@ func TestAccountModelTestCancellationClosesStream(t *testing.T) {
 	}
 }
 
-// TestAccountModelTestOutputBound 验证上游和输出记录器均有硬性内存上限。
+// TestAccountModelTestOutputBound 验证并发正文收集不超过限制，非正文元数据不占正文额度。
 func TestAccountModelTestOutputBound(t *testing.T) {
-	stream := strings.Repeat(": padding\n", accountModelTestMaxBytes/10+1)
-	svc, _, _ := modelTestFixture(modelTestAccount(PlatformOpenAI), stream)
-	result, err := svc.RunModelTestBackground(context.Background(), 900, "gpt-5.4", "prompt", "")
-	require.NoError(t, err)
-	require.Equal(t, "failed", result.Status)
-	require.Contains(t, result.ErrorMessage, "2 MiB")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	recorder := &accountModelTestRecorder{header: make(http.Header), cancel: cancel}
+	recorder.record(TestEvent{Type: "status", Text: strings.Repeat("metadata", 1<<20)})
+	require.Empty(t, recorder.snapshot().text)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = recorder.Write([]byte(strings.Repeat("x", accountModelTestMaxBytes/4)))
+			recorder.record(TestEvent{Type: "content", Text: strings.Repeat("x", AccountModelTestMaxResponse/4)})
 		}()
 	}
 	wg.Wait()
-	output, overflow := recorder.snapshot()
-	require.True(t, overflow)
-	require.LessOrEqual(t, len(output), accountModelTestMaxBytes)
+	snapshot := recorder.snapshot()
+	require.True(t, snapshot.overflow)
+	require.False(t, snapshot.complete)
+	require.Len(t, snapshot.text, AccountModelTestMaxResponse)
 	require.Error(t, ctx.Err())
 }
 
@@ -298,14 +358,14 @@ func TestAccountModelTestBedrockPrettyJSON(t *testing.T) {
 			account.Credentials["region"] = "us-east-1"
 			body := "{\n\n  \"type\": \"message\",\n  \"content\": [{\"type\":\"text\",\"text\":\"answer\"}],\n  \"stop_reason\":\"end_turn\"\n}"
 			if overflow {
-				body += strings.Repeat(" ", accountModelTestMaxBytes)
+				body += strings.Repeat(" ", accountModelTestMaxNonStreamBytes)
 			}
 			svc, upstream, _ := modelTestFixture(account, body)
 			result, err := svc.RunModelTestBackground(context.Background(), 900, "claude-sonnet-4-6", "bedrock-user-prompt", "")
 			require.NoError(t, err)
 			if overflow {
 				require.Equal(t, "failed", result.Status)
-				require.Contains(t, result.ErrorMessage, "2 MiB")
+				require.Contains(t, result.ErrorMessage, "非流式响应超过 16 MiB")
 			} else {
 				require.Equal(t, "success", result.Status, result.ErrorMessage)
 				require.Equal(t, "answer", result.ResponseText)

@@ -43,6 +43,6 @@ const duration = computed(() => {
       </template>
       <pre v-else class="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-gray-50 p-3 text-xs leading-relaxed dark:bg-dark-900">{{ job.response_text }}</pre>
     </div>
-    <details class="text-xs text-gray-500 dark:text-gray-400"><summary class="cursor-pointer">{{ t('admin.accountModelTest.promptContent') }}</summary><p class="mt-2 whitespace-pre-wrap break-words">{{ job.prompt }}</p></details>
+    <details class="text-xs text-gray-500 dark:text-gray-400"><summary class="cursor-pointer">{{ t('admin.accountModelTest.promptContent') }}</summary><p class="mt-2 whitespace-pre-wrap break-words">{{ job.prompt }}</p><p v-if="job.expected_answer" class="mt-2 whitespace-pre-wrap break-words">{{ t('admin.accountModelTest.expectedAnswer') }}：{{ job.expected_answer }}</p></details>
   </div>
 </template>

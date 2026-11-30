@@ -21,16 +21,18 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const accountModelTestMaxBytes = 2 << 20
+const accountModelTestMaxEventBytes = 16 << 20
+const accountModelTestMaxNonStreamBytes = 16 << 20
 const accountModelTestMaxOutputTokens = 16384
 
 type accountModelTestContextKey struct{}
 
 // accountModelTestOptions 仅随独立后台测试传递，不改变旧连接测试的默认行为。
 type accountModelTestOptions struct {
-	prompt  string
-	effort  string
-	secrets []string
+	prompt   string
+	effort   string
+	secrets  []string
+	recorder *accountModelTestRecorder
 }
 
 // accountModelTestOptionsFromContext 读取本次测试的独立参数，普通连接测试返回 nil。
@@ -68,25 +70,27 @@ func (s *AccountTestService) RunModelTestBackground(ctx context.Context, account
 	}
 	effort := strings.TrimSpace(reasoningEffort)
 	switch effort {
-	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
 	default:
 		return finish(fmt.Errorf("不支持的 reasoning_effort：%s", effort))
 	}
-	if len(prompt) > accountModelTestMaxBytes {
-		return finish(errors.New("测试提示词超过 2 MiB 限制"))
+	if len(prompt) > AccountModelTestMaxPrompt {
+		return finish(errors.New("测试提示词超过 16 KiB 限制"))
 	}
-	testCtx, cancel := context.WithCancel(context.WithValue(ctx, accountModelTestContextKey{}, &accountModelTestOptions{prompt: prompt, effort: effort}))
+	opts := &accountModelTestOptions{prompt: prompt, effort: effort}
+	testCtx, cancel := context.WithCancel(context.WithValue(ctx, accountModelTestContextKey{}, opts))
 	defer cancel()
 	w := &accountModelTestRecorder{header: make(http.Header), cancel: cancel}
+	opts.recorder = w
 	c, _ := gin.CreateTestContext(w)
 	c.Request = (&http.Request{}).WithContext(testCtx)
 	c.Set(accountTestBackgroundKey, true)
 	testErr := s.TestAccountConnection(c, accountID, modelID, prompt, AccountTestModeDefault)
-	body, overflow := w.snapshot()
-	result.ResponseText, result.ErrorMessage = parseTestSSEOutput(body)
+	snapshot := w.snapshot()
+	result.ResponseText, result.ErrorMessage = snapshot.text, snapshot.errorMessage
 	defer func() { result.ErrorMessage = redactAccountModelTestError(testCtx, result.ErrorMessage) }()
-	if overflow {
-		return finish(errors.New("测试输出超过 2 MiB 限制"))
+	if snapshot.overflow {
+		return finish(errors.New("回答正文超过 2 MiB，已截断并取消上游请求"))
 	}
 	if err := ctx.Err(); err != nil {
 		return finish(err)
@@ -97,29 +101,29 @@ func (s *AccountTestService) RunModelTestBackground(ctx context.Context, account
 	if result.ErrorMessage != "" {
 		return finish(nil)
 	}
-	complete := false
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, "data: ") {
-			var event TestEvent
-			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) == nil && event.Type == "test_complete" && event.Success {
-				complete = true
-			}
-		}
-	}
-	if !complete || strings.TrimSpace(result.ResponseText) == "" {
+	if !snapshot.complete || strings.TrimSpace(result.ResponseText) == "" {
 		return finish(errors.New("上游未明确完成或没有返回文本回答"))
 	}
 	result.Status = "success"
 	return finish(nil)
 }
 
-// accountModelTestRecorder 为后台 SSE 提供有界、并发安全的内存写入器。
+// accountModelTestRecorder 直接收集结构化正文与终态，不保留 SSE 封装及非正文元数据。
 type accountModelTestRecorder struct {
-	mu       sync.Mutex
-	header   http.Header
-	body     bytes.Buffer
-	overflow bool
-	cancel   context.CancelFunc
+	mu           sync.Mutex
+	header       http.Header
+	body         bytes.Buffer
+	errorMessage string
+	complete     bool
+	overflow     bool
+	cancel       context.CancelFunc
+}
+
+type accountModelTestSnapshot struct {
+	text         string
+	errorMessage string
+	complete     bool
+	overflow     bool
 }
 
 // Header 返回响应头；测试流程在输出事件前完成头部设置。
@@ -131,23 +135,48 @@ func (w *accountModelTestRecorder) WriteHeader(int) {}
 // Flush 满足 SSE 刷新接口，内存输出无需额外刷新。
 func (w *accountModelTestRecorder) Flush() {}
 
-// Write 仅保留完整写入片段，超限时取消上游以防继续累计内存。
+// Write 仅满足响应接口；新测试的有效输出必须通过 record 接收，不缓存非结构化响应。
 func (w *accountModelTestRecorder) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.overflow || w.body.Len()+len(p) > accountModelTestMaxBytes {
-		w.overflow = true
-		w.cancel()
-		return 0, errors.New("测试输出超过 2 MiB 限制")
-	}
-	return w.body.Write(p)
+	return len(p), nil
 }
 
-// snapshot 返回完成后的不可变输出与超限状态。
-func (w *accountModelTestRecorder) snapshot() (string, bool) {
+// record 按正文 UTF-8 字节计量，超限保留完整字符前缀后取消上游，忽略事件封装开销。
+func (w *accountModelTestRecorder) record(event TestEvent) {
+	w.mu.Lock()
+	if w.overflow {
+		w.mu.Unlock()
+		return
+	}
+	stop := false
+	switch event.Type {
+	case "content":
+		remaining := AccountModelTestMaxResponse - w.body.Len()
+		if len(event.Text) > remaining {
+			w.body.WriteString(truncateModelTestText(event.Text, remaining))
+			w.overflow = true
+			w.complete = false
+			stop = true
+		} else {
+			w.body.WriteString(event.Text)
+		}
+	case "error":
+		w.errorMessage = truncateModelTestText(event.Error, 8192)
+		w.complete = false
+	case "test_complete":
+		w.complete = event.Success && w.errorMessage == ""
+	}
+	w.mu.Unlock()
+	// 取消回调可能关闭正在读取的响应体，不能持有记录器锁等待其结束。
+	if stop && w.cancel != nil {
+		w.cancel()
+	}
+}
+
+// snapshot 返回正文、错误及完成状态的独立快照，供后台任务直接保存。
+func (w *accountModelTestRecorder) snapshot() accountModelTestSnapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.body.String(), w.overflow
+	return accountModelTestSnapshot{text: w.body.String(), errorMessage: w.errorMessage, complete: w.complete, overflow: w.overflow}
 }
 
 // validateAccountModelTestTarget 在凭据处理和媒体路由之前拦截非文本测试目标。
@@ -272,7 +301,7 @@ func applyAccountModelTestPayload(c *gin.Context, payload map[string]any, protoc
 		}
 		generation["maxOutputTokens"] = accountModelTestMaxOutputTokens
 		if opts.effort != "" {
-			// 只使用模型原生档位，不把 none/xhigh/max 或预算数值猜测转换成其他档位。
+			// 只使用模型原生档位，不把 none/xhigh/max/ultra 或预算数值猜测转换成其他档位。
 			if geminiThinkingParamForModel(model) != geminiThinkingParamLevel || geminiModelNameCarriesThinkingTier(model) ||
 				(opts.effort != "minimal" && opts.effort != "low" && opts.effort != "medium" && opts.effort != "high") ||
 				geminiThinkingLevelFor(model, claudeThinkingIntent{tier: opts.effort}) != opts.effort {
@@ -310,9 +339,9 @@ func readAccountTestBody(ctx context.Context, body io.Reader) ([]byte, error) {
 		stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
 		defer stop()
 	}
-	b, err := io.ReadAll(io.LimitReader(body, accountModelTestMaxBytes+1))
-	if len(b) > accountModelTestMaxBytes {
-		return b[:accountModelTestMaxBytes], errors.New("上游响应超过 2 MiB 限制")
+	b, err := io.ReadAll(io.LimitReader(body, accountModelTestMaxNonStreamBytes+1))
+	if len(b) > accountModelTestMaxNonStreamBytes {
+		return b[:accountModelTestMaxNonStreamBytes], errors.New("上游非流式响应超过 16 MiB 限制")
 	}
 	return b, err
 }
@@ -330,8 +359,11 @@ func (s *AccountTestService) processAccountModelTestJSONResult(c *gin.Context, b
 	if err := c.Request.Context().Err(); err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
-	if len(body) > accountModelTestMaxBytes || !gjson.ValidBytes(body) {
-		return s.sendErrorAndEnd(c, "上游 JSON 无效或超过 2 MiB 限制")
+	if len(body) > accountModelTestMaxNonStreamBytes {
+		return s.sendErrorAndEnd(c, "上游非流式响应超过 16 MiB 限制")
+	}
+	if !gjson.ValidBytes(body) {
+		return s.sendErrorAndEnd(c, "上游非流式响应 JSON 无效")
 	}
 	state := &accountModelTestStreamState{protocol: protocol}
 	texts, err := state.consume(gjson.ParseBytes(body))
@@ -348,24 +380,22 @@ func (s *AccountTestService) processAccountModelTestJSONResult(c *gin.Context, b
 	return nil
 }
 
-// processAccountModelTestStream 有界读取 SSE，只有成功终态且存在文本时发出完成事件。
+// processAccountModelTestStream 逐事件读取 SSE，限制单事件内存而不限制原始流累计字节。
+// 成功只取决于有效正文与上游成功终态，不受 Scanner 对终态后数据的预读影响。
 func (s *AccountTestService) processAccountModelTestStream(c *gin.Context, body io.Reader, protocol string) error {
 	ctx := c.Request.Context()
 	if closer, ok := body.(io.Closer); ok {
 		stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
 		defer stop()
 	}
-	limited := &io.LimitedReader{R: body, N: accountModelTestMaxBytes + 1}
-	scanner := bufio.NewScanner(limited)
-	scanner.Buffer(make([]byte, 4096), accountModelTestMaxBytes+1)
+	scanner := bufio.NewScanner(body)
+	// 额外空间仅用于 data: 前缀及换行，解析后的单事件仍受 16 MiB 限制。
+	scanner.Buffer(make([]byte, 4096), accountModelTestMaxEventBytes+64)
 	state := &accountModelTestStreamState{protocol: protocol}
 	var pending strings.Builder
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
-		}
-		if limited.N <= 0 {
-			return s.sendErrorAndEnd(c, "上游 SSE 超过 2 MiB 限制")
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -388,7 +418,14 @@ func (s *AccountTestService) processAccountModelTestStream(c *gin.Context, body 
 			}
 			break
 		}
+		separator := 0
 		if pending.Len() > 0 {
+			separator = 1
+		}
+		if pending.Len()+separator+len(line) > accountModelTestMaxEventBytes {
+			return s.sendErrorAndEnd(c, "上游 SSE 单事件超过 16 MiB 限制")
+		}
+		if separator != 0 {
 			pending.WriteByte('\n')
 		}
 		pending.WriteString(line)
@@ -410,10 +447,16 @@ func (s *AccountTestService) processAccountModelTestStream(c *gin.Context, body 
 	if err := ctx.Err(); err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
-	if err := scanner.Err(); err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("读取模型响应失败：%s", err))
-	}
 	if !state.done {
+		if err := scanner.Err(); err != nil {
+			if errors.Is(err, bufio.ErrTooLong) {
+				return s.sendErrorAndEnd(c, "上游 SSE 单事件超过 16 MiB 限制")
+			}
+			return s.sendErrorAndEnd(c, fmt.Sprintf("读取模型响应失败：%s", err))
+		}
+		if pending.Len() > 0 {
+			return s.sendErrorAndEnd(c, "上游 SSE 事件 JSON 未完整结束")
+		}
 		return s.sendErrorAndEnd(c, "上游流在成功终态之前结束")
 	}
 	if !state.hasText {

@@ -19,7 +19,7 @@ import (
 const (
 	AccountModelTestMaxResults  = 500
 	AccountModelTestMaxPrompt   = 16384
-	AccountModelTestMaxResponse = 131072
+	AccountModelTestMaxResponse = 2 << 20
 	accountModelTestMaxPending  = 100
 	accountModelTestMaxRecent   = 1000
 	accountModelTestRecentBytes = 32 << 20
@@ -41,6 +41,8 @@ type AccountModelTestJob struct {
 	Prompt          string     `json:"prompt"`
 	PromptKey       string     `json:"prompt_key"`
 	ReasoningEffort string     `json:"reasoning_effort"`
+	PresetKey       string     `json:"preset_key,omitempty"`
+	ExpectedAnswer  string     `json:"expected_answer,omitempty"`
 	Status          string     `json:"status"`
 	ResponseText    string     `json:"response_text"`
 	ErrorMessage    string     `json:"error_message"`
@@ -57,6 +59,8 @@ type AccountModelTestInput struct {
 	Prompt          string `json:"prompt"`
 	PromptKey       string `json:"prompt_key"`
 	ReasoningEffort string `json:"reasoning_effort"`
+	PresetKey       string `json:"preset_key,omitempty"`
+	ExpectedAnswer  string `json:"expected_answer,omitempty"`
 }
 
 type AccountModelTestResults struct {
@@ -66,6 +70,7 @@ type AccountModelTestResults struct {
 
 // AccountModelTestRepository 的写入操作必须在管理员清空水位锁内完成。
 type AccountModelTestRepository interface {
+	ListPresets(context.Context) ([]AccountModelTestPreset, error)
 	RecoverInterrupted(context.Context) error
 	PutPending(context.Context, int64, AccountModelTestJob) error
 	SaveResults(context.Context, int64, []AccountModelTestJob) error
@@ -130,6 +135,9 @@ func (s *AccountModelTestService) Start() error {
 }
 
 func validateAccountModelTestInput(in *AccountModelTestInput) error {
+	if err := validateModelTestPresetSnapshot(in.PresetKey, in.ExpectedAnswer); err != nil {
+		return err
+	}
 	in.ModelID = strings.TrimSpace(in.ModelID)
 	in.Prompt = strings.TrimSpace(in.Prompt)
 	in.ReasoningEffort = strings.TrimSpace(in.ReasoningEffort)
@@ -145,7 +153,7 @@ func validateAccountModelTestInput(in *AccountModelTestInput) error {
 		return errors.New("不支持的题目类型")
 	}
 	switch in.ReasoningEffort {
-	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
 	default:
 		return errors.New("不支持的 reasoning 参数")
 	}
@@ -195,7 +203,7 @@ func (s *AccountModelTestService) Create(ctx context.Context, adminID int64, in 
 		}
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	job := AccountModelTestJob{ID: uuid.NewString(), AccountID: in.AccountID, AccountName: account.Name, Platform: account.Platform, ModelID: in.ModelID, Prompt: in.Prompt, PromptKey: in.PromptKey, ReasoningEffort: in.ReasoningEffort, Status: "queued", CreatedAt: now, Persisted: true}
+	job := AccountModelTestJob{ID: uuid.NewString(), AccountID: in.AccountID, AccountName: account.Name, Platform: account.Platform, ModelID: in.ModelID, Prompt: in.Prompt, PromptKey: in.PromptKey, ReasoningEffort: in.ReasoningEffort, PresetKey: in.PresetKey, ExpectedAnswer: in.ExpectedAnswer, Status: "queued", CreatedAt: now, Persisted: true}
 	if err := s.repo.PutPending(ctx, adminID, job); err != nil {
 		return nil, ErrModelTestUnavailable
 	}
@@ -304,7 +312,7 @@ func (s *AccountModelTestService) finish(r *accountModelTestRuntime, result *Sch
 	if len(r.job.ResponseText) > AccountModelTestMaxResponse {
 		r.job.ResponseText = truncateModelTestText(r.job.ResponseText, AccountModelTestMaxResponse)
 		r.job.Status = "failed"
-		r.job.ErrorMessage = "回答超过 128 KiB，已截断，请导出保留内容"
+		r.job.ErrorMessage = "回答正文超过 2 MiB，已截断，请导出保留内容"
 	}
 	r.job.ErrorMessage = truncateModelTestText(r.job.ErrorMessage, 8192)
 	if r.job.Status == "success" && r.job.PromptKey == "pelican" && !validModelTestSVG(r.job.ResponseText) {
@@ -522,28 +530,23 @@ func sortModelTestJobs(jobs []AccountModelTestJob) {
 	})
 }
 
+// ListJobs 只提供在途任务和有界近期快照，持久历史由 ListResults 单独读取，避免重复返回大正文。
 func (s *AccountModelTestService) ListJobs(ctx context.Context, adminID int64) ([]AccountModelTestJob, error) {
 	if err := s.Start(); err != nil {
 		return nil, ErrModelTestUnavailable
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	data, err := s.listResultsLocked(ctx, adminID)
 	jobs := []AccountModelTestJob{}
-	if data != nil {
-		jobs = append(jobs, data.Results...)
-	}
 	seen := map[string]bool{}
-	for _, job := range jobs {
-		seen[job.ID] = true
-	}
-	for _, r := range s.active {
-		if r.adminID == adminID && !r.hidden && !seen[r.job.ID] {
-			jobs = append(jobs, r.job)
+	cleared := s.cleared[adminID]
+	for _, collection := range []map[string]*accountModelTestRuntime{s.active, s.recent} {
+		for _, r := range collection {
+			if r.adminID == adminID && !r.hidden && !seen[r.job.ID] && r.job.CreatedAt.After(cleared) {
+				jobs = append(jobs, r.job)
+				seen[r.job.ID] = true
+			}
 		}
-	}
-	if err != nil && len(jobs) == 0 {
-		return nil, err
 	}
 	sortModelTestJobs(jobs)
 	return jobs, nil
@@ -558,7 +561,7 @@ func (s *AccountModelTestService) Import(ctx context.Context, adminID int64, job
 	}
 	for i := range jobs {
 		job := &jobs[i]
-		in := AccountModelTestInput{AccountID: job.AccountID, ModelID: job.ModelID, Prompt: job.Prompt, PromptKey: job.PromptKey, ReasoningEffort: job.ReasoningEffort}
+		in := AccountModelTestInput{AccountID: job.AccountID, ModelID: job.ModelID, Prompt: job.Prompt, PromptKey: job.PromptKey, ReasoningEffort: job.ReasoningEffort, PresetKey: job.PresetKey, ExpectedAnswer: job.ExpectedAnswer}
 		if err := validateAccountModelTestInput(&in); err != nil {
 			return nil, fmt.Errorf("第 %d 条结果：%w", i+1, err)
 		}

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountListItem } from '@/types'
 import type { ModelTestJob } from '@/api/admin/accountModelTest'
-import { filterAndSortTestAccounts, isTextTestModel, latestModelTests, localModelTestOptions, snapshotBillingRate, snapshotUsagePercent } from '../accountModelTest'
-import { createModelTestArchive, parseModelTestArchive, splitModelTestImport } from '../accountModelTestArchive'
+import { filterAndSortTestAccounts, isTextTestModel, latestModelTests, localModelTestOptions, modelTestPlanLabel, modelTestPlanOptions, MODEL_TEST_MAX_RESPONSE_BYTES, MODEL_TEST_PAGE_SIZE, snapshotBillingRate, snapshotUsagePercent } from '../accountModelTest'
+import { createModelTestArchive, MODEL_TEST_IMPORT_MAX_BYTES, parseModelTestArchive, splitModelTestImport } from '../accountModelTestArchive'
 import { buildModelTestPreview, MODEL_TEST_PREVIEW_CSP } from '../accountModelTestPreview'
 
 function account(id: number, extra: Partial<AccountListItem> = {}): AccountListItem {
@@ -17,7 +17,7 @@ describe('账号模型测试数据', () => {
   it('先全局按最新结果排序，再进行 25 条分页，且筛选账号 ID', () => {
     const accounts = Array.from({ length: 40 }, (_, index) => account(index + 1))
     const latest = latestModelTests([job()])
-    const filters = { search: '', platform: '', type: '', status: '' }
+    const filters = { search: '', platform: '', type: '', status: '', plan: '' }
     expect(filterAndSortTestAccounts(accounts, latest, filters).slice(0, 25)[0].id).toBe(30)
     expect(filterAndSortTestAccounts(accounts, latest, { ...filters, search: '30' }).map(item => item.id)).toEqual([30])
     expect(filterAndSortTestAccounts(accounts, latest, { ...filters, status: 'inactive' })).toEqual([])
@@ -37,9 +37,10 @@ describe('账号模型测试数据', () => {
     expect(isTextTestModel(model)).toBe(false)
   })
 
-  it('始终保留 6a，且只读取配置里的文本模型', () => {
-    expect(localModelTestOptions([])).toEqual(['6a'])
+  it('没有硬编码模型，合并预设与账号里的文本模型并去重', () => {
+    expect(localModelTestOptions([])).toEqual([])
     expect(localModelTestOptions([account(1, { credentials: { model_mapping: { 'my-text': 'gpt-5', 'gpt-image-1': 'x', '*': 'y' }, allowed_models: ['6a', 'my-text', 'claude-sonnet'] } })])).toEqual(['6a', 'claude-sonnet', 'my-text'])
+    expect(localModelTestOptions([account(1, { credentials: { allowed_models: ['text-b', 'text-a'] } })], ['text-b', 'custom-model', 'text-b', 'gpt-image-1'])).toEqual(['text-b', 'custom-model', 'text-a'])
   })
 
   it('区分缺失、真实零值、过期用量', () => {
@@ -78,6 +79,112 @@ describe('账号模型测试数据', () => {
     expect(batches.length).toBeGreaterThan(1)
     expect(batches.flat()).toEqual(records)
     for (const results of batches) expect(new TextEncoder().encode(JSON.stringify({ results })).length).toBeLessThanOrEqual(3000)
+  })
+
+  it('两 MiB 正文即使 JSON 转义膨胀，也能完整分批导入', () => {
+    const response = '\u0001'.repeat(MODEL_TEST_MAX_RESPONSE_BYTES)
+    const records = [job({ id: 'large-1', response_text: response }), job({ id: 'large-2', response_text: response })]
+    const batches = splitModelTestImport(records)
+    expect(batches).toHaveLength(2)
+    expect(batches.flat()).toEqual(records)
+    for (const results of batches) {
+      const bytes = new TextEncoder().encode(JSON.stringify({ results })).length
+      expect(bytes).toBeGreaterThan(8 * 1024 * 1024)
+      expect(bytes).toBeLessThanOrEqual(MODEL_TEST_IMPORT_MAX_BYTES)
+    }
+    expect(parseModelTestArchive(JSON.stringify(createModelTestArchive(42, records)), 42)).toEqual(records)
+  })
+
+  it('按正文实际 UTF-8 字节拒绝超过两 MiB 的导入，边界以内保持完整', () => {
+    const response = '答'.repeat(Math.floor(MODEL_TEST_MAX_RESPONSE_BYTES / 3))
+    const archive = createModelTestArchive(42, [job({ response_text: response })])
+    expect(parseModelTestArchive(JSON.stringify(archive), 42)[0].response_text).toBe(response)
+    archive.results[0].response_text += '答'
+    expect(() => parseModelTestArchive(JSON.stringify(archive), 42)).toThrow('INVALID_ARCHIVE')
+  })
+
+  it('归档兼容旧结果，并保留新结果的预设与参考答案快照', () => {
+    const records = [job(), job({ id: 'new', preset_key: 'math-v2', expected_answer: '21', reasoning_effort: 'ultra' })]
+    const restored = parseModelTestArchive(JSON.stringify(createModelTestArchive(42, records)), 42)
+    expect(restored).toEqual(records)
+    expect(restored[0].expected_answer).toBeUndefined()
+    expect(restored[1].expected_answer).toBe('21')
+    expect(restored[1].reasoning_effort).toBe('ultra')
+  })
+
+  it.each([
+    { preset_key: 'custom' }, { preset_key: 'a'.repeat(65) }, { preset_key: '<script>' }, { preset_key: 'math\n' },
+    { expected_answer: '答\u0000案' },
+    { preset_key: 12 }, { expected_answer: null }, { expected_answer: 9 }, { expected_answer: '答'.repeat(1366) }
+  ])('拒绝格式或长度无效的预设快照 %j', fields => {
+    const archive = createModelTestArchive(42, [job(fields as Partial<ModelTestJob>)])
+    expect(() => parseModelTestArchive(JSON.stringify(archive), 42)).toThrow('INVALID_ARCHIVE')
+  })
+})
+
+describe('账号模型测试套餐筛选', () => {
+  const filters = { search: '', platform: '', type: '', status: '', plan: '' }
+  const accounts = [
+    account(1, { credentials: { plan_type: ' PLUS ' }, parent_plan_type: 'pro' }),
+    account(2, { credentials: { plan_type: 'pro' } }),
+    account(3, { credentials: { plan_type: 'chatgptpro' } }),
+    account(4, { credentials: { plan_type: 'prolite' } }),
+    account(5, { credentials: { plan_type: 'promax' } }),
+    account(6, { platform: 'antigravity', credentials: { plan_type: 'Pro' } }),
+    account(7, { credentials: { plan_type: 42 }, parent_plan_type: 'promax', extra: { subscription_tier: 'plus' } }),
+    account(8, { credentials: { plan_type: '  ' }, parent_plan_type: ' ', extra: { subscription_tier: 'plus' } }),
+    account(9)
+  ]
+
+  function optionValue(label: string) {
+    const matches = modelTestPlanOptions(accounts).filter(option => option.label === label)
+    expect(matches).toHaveLength(1)
+    return matches[0].value
+  }
+
+  it.each([
+    { label: 'Plus', ids: [1, 8] },
+    { label: 'Pro 100', ids: [4] },
+    { label: 'Pro 200', ids: [2, 3] },
+    { label: 'Pro 500', ids: [5, 7] }
+  ])('选择 $label 时使用卡片所示档位，且不会混入其他平台的 Pro', ({ label, ids }) => {
+    const matches = filterAndSortTestAccounts(accounts, new Map(), { ...filters, plan: optionValue(label) })
+    expect(matches.map(item => item.id)).toEqual(ids)
+    expect(matches.map(modelTestPlanLabel)).toEqual(ids.map(() => label))
+  })
+
+  it.each([
+    { search: '200Pro', ids: [2, 3] },
+    { search: 'Pro 200', ids: [2, 3] },
+    { search: '500Pro', ids: [5, 7] },
+    { search: 'PLUS', ids: [1, 8] }
+  ])('用展示名或用户输入别名 $search 搜索套餐', ({ search, ids }) => {
+    expect(filterAndSortTestAccounts(accounts, new Map(), { ...filters, search }).map(item => item.id)).toEqual(ids)
+  })
+
+  it('无套餐账号在未选套餐时保留，不会误判为某个 OpenAI 套餐', () => {
+    const withoutPlan = account(9)
+    expect(modelTestPlanLabel(withoutPlan)).toBe('')
+    expect(filterAndSortTestAccounts([withoutPlan], new Map(), filters)).toEqual([withoutPlan])
+    expect(modelTestPlanLabel(accounts[5])).not.toBe('Pro 200')
+  })
+
+  it('跨原始分页组合账号名、平台、接入类型、状态和套餐，按最近测试结果排序', () => {
+    const candidates = Array.from({ length: MODEL_TEST_PAGE_SIZE }, (_, i) => account(i + 1))
+    const target = { name: 'West Pool', credentials: { plan_type: 'pro' } }
+    candidates.push(
+      account(41, target),
+      account(42, { ...target, status: 'inactive' }),
+      account(43, { ...target, type: 'apikey' }),
+      account(44, { ...target, platform: 'antigravity' }),
+      account(45, { ...target, credentials: { plan_type: 'promax' } }),
+      account(46, { ...target, name: 'East Pool' }),
+      account(47, target)
+    )
+    const matches = filterAndSortTestAccounts(candidates, latestModelTests([job({ account_id: 47 })]), {
+      plan: optionValue('Pro 200'), search: 'west', platform: 'openai', type: 'oauth', status: 'active'
+    })
+    expect(matches.slice(0, MODEL_TEST_PAGE_SIZE).map(item => item.id)).toEqual([47, 41])
   })
 })
 

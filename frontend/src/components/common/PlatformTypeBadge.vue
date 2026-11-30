@@ -69,7 +69,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AccountPlatform, AccountType } from '@/types'
 import { platformLabel as sharedPlatformLabel } from '@/utils/platformColors'
-import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
+import { normalizePlanType, platformPlanTypeLabel } from '@/utils/planType'
 import GrokFreeIcon from './GrokFreeIcon.vue'
 import PlatformIcon from './PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -116,43 +116,9 @@ const typeLabel = computed(() => {
 
 const normalizedPlanType = computed(() => normalizePlanType(props.planType))
 
-const planLabel = computed(() => {
-  if (!normalizedPlanType.value) return ''
-  // ChatGPT 档位命名（Pro 100 / Pro 200 / Pro 500、Business / Business Premium）只适用于
-  // OpenAI：Antigravity 与 Grok 各自的 pro/team 沿用下面的通用标签。
-  if (props.platform === 'openai') {
-    const label = openAIPlanTypeLabel(props.planType)
-    if (label) return label
-  }
-  switch (normalizedPlanType.value) {
-    case 'plus':
-      return 'Plus'
-    case 'team':
-      return 'Team'
-    case 'chatgptpro':
-    case 'pro':
-      return 'Pro'
-    case 'free':
-    case 'basic':
-      return props.platform === 'grok' ? 'Grok Free' : 'Free'
-    case 'supergrok':
-      return 'SuperGrok'
-    case 'supergroklite':
-      return 'SuperGrok Lite'
-    case 'supergrokplus':
-      return 'SuperGrok Plus'
-    case 'supergrokheavy':
-      return 'SuperGrok Heavy'
-    case 'heavy':
-      return 'Heavy'
-    case 'xbasic':
-      return 'X Basic'
-    case 'abnormal':
-      return t('admin.accounts.subscriptionAbnormal')
-    default:
-      return props.planType
-  }
-})
+const planLabel = computed(() => normalizedPlanType.value === 'abnormal'
+  ? t('admin.accounts.subscriptionAbnormal')
+  : platformPlanTypeLabel(props.platform, props.planType))
 
 const isGrokFreePlan = computed(() =>
   props.platform === 'grok' &&

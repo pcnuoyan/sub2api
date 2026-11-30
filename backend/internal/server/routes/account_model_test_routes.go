@@ -10,6 +10,7 @@ func registerAccountModelTestRoutes(admin *gin.RouterGroup, h *handler.Handlers)
 		return
 	}
 	test := h.Admin.AccountModelTest
+	admin.GET("/account-model-test-presets", test.Presets)
 	admin.GET("/account-model-test-jobs", test.Jobs)
 	admin.POST("/account-model-test-jobs", test.Create)
 	admin.DELETE("/account-model-test-jobs/:id", test.Cancel)

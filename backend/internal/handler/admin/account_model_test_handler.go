@@ -40,11 +40,25 @@ func respondModelTestError(c *gin.Context, err error) {
 		response.NotFound(c, err.Error())
 	case errors.Is(err, service.ErrModelTestBusy):
 		response.Error(c, http.StatusConflict, err.Error())
-	case errors.Is(err, service.ErrModelTestUnavailable):
+	case errors.Is(err, service.ErrModelTestUnavailable), errors.Is(err, service.ErrModelTestPresetsUnavailable):
 		response.Error(c, http.StatusServiceUnavailable, err.Error())
 	default:
 		response.BadRequest(c, err.Error())
 	}
+}
+
+// Presets 仅向完整管理员返回共享测试预设，读取配置不会创建或执行测试任务。
+func (h *AccountModelTestHandler) Presets(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if _, ok := modelTestAdminID(c); !ok {
+		return
+	}
+	presets, err := h.service.ListPresets(c.Request.Context())
+	if err != nil {
+		respondModelTestError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"presets": presets})
 }
 
 func (h *AccountModelTestHandler) Create(c *gin.Context) {
@@ -52,7 +66,8 @@ func (h *AccountModelTestHandler) Create(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10)
+	// 字段仍分别限制为 16 KiB 和 4 KiB；传输上限额外容纳 JSON 转义膨胀。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
 	var in service.AccountModelTestInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		response.BadRequest(c, "测试请求格式或长度无效")

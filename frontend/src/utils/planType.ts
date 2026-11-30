@@ -41,3 +41,39 @@ export function openAIPlanTypeLabel(value?: string | null, display: 'status' | '
     default: return ''
   }
 }
+
+/** 平台共用的套餐显示名；仅 OpenAI 使用带价格的 Pro 档位。 */
+export function platformPlanTypeLabel(platform: string, value?: string | null): string {
+  const key = normalizePlanType(value)
+  if (!key) return ''
+  if (platform === 'openai') {
+    const label = openAIPlanTypeLabel(value)
+    if (label) return label
+  }
+  switch (key) {
+    case 'plus':
+      return 'Plus'
+    case 'team':
+      return 'Team'
+    case 'chatgptpro':
+    case 'pro':
+      return 'Pro'
+    case 'free':
+    case 'basic':
+      return platform === 'grok' ? 'Grok Free' : 'Free'
+    case 'supergrok':
+      return 'SuperGrok'
+    case 'supergroklite':
+      return 'SuperGrok Lite'
+    case 'supergrokplus':
+      return 'SuperGrok Plus'
+    case 'supergrokheavy':
+      return 'SuperGrok Heavy'
+    case 'heavy':
+      return 'Heavy'
+    case 'xbasic':
+      return 'X Basic'
+    default:
+      return value?.trim() || ''
+  }
+}

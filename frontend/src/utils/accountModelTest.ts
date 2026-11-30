@@ -1,11 +1,12 @@
 import type { AccountListItem } from '@/types'
 import type { ModelTestJob } from '@/api/admin/accountModelTest'
+import { normalizePlanType, platformPlanTypeLabel } from '@/utils/planType'
 
 export const MODEL_TEST_PAGE_SIZE = 25
 export const MODEL_TEST_MAX_PROMPT_BYTES = 16384
-export const MODEL_TEST_REASONING = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-export const CANDY_PROMPT = '小明原来有 12 颗糖，给了小红 5 颗，又从妈妈那里得到 2 颗。小明现在有多少颗糖？只输出最终数字，不要解释。'
-export const PELICAN_PROMPT = '请返回一份完整、可独立打开的 HTML，包含 SVG 2D 动画：一只鹈鹕骑自行车。使用内联 SVG 和 CSS 或 SVG 动画展示车轮转动、踩踏和鹈鹕的动作。不要使用 JavaScript、外部资源、图片、链接或网络请求。直接输出 HTML 源码，不要解释。'
+export const MODEL_TEST_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+export const MODEL_TEST_MAX_EXPECTED_ANSWER_BYTES = 4096
+export const MODEL_TEST_REASONING = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 
 export function isActiveModelTest(job: Pick<ModelTestJob, 'status'>): boolean {
   return job.status === 'queued' || job.status === 'running'
@@ -41,24 +42,56 @@ export interface ModelTestAccountFilters {
   platform: string
   type: string
   status: string
+  plan: string
+}
+
+function modelTestPlanSource(account: AccountListItem): string {
+  const candidates = [account.credentials?.plan_type, account.parent_plan_type, account.extra?.subscription_tier, account.credentials?.subscription_tier]
+  return candidates.find((value): value is string => typeof value === 'string' && !!value.trim())?.trim() ?? ''
+}
+
+export function modelTestPlanLabel(account: AccountListItem): string {
+  return platformPlanTypeLabel(account.platform, modelTestPlanSource(account))
+}
+
+// 接受「200Pro」和「Pro 200」两种输入，同时保留其他平台普通 Pro 的含义。
+function modelTestPlanKey(value: string): string {
+  return normalizePlanType(value).replace(/^(\d+)pro$/, 'pro$1')
+}
+
+export function modelTestPlanOptions(accounts: readonly AccountListItem[]): { value: string; label: string }[] {
+  const choices = new Map<string, string>()
+  for (const account of accounts) {
+    const label = modelTestPlanLabel(account)
+    const key = modelTestPlanKey(label)
+    if (key && !choices.has(key)) choices.set(key, label)
+  }
+  return Array.from(choices, ([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
 }
 
 export function filterAndSortTestAccounts(accounts: readonly AccountListItem[], latest: ReadonlyMap<number, ModelTestJob>, filters: ModelTestAccountFilters): AccountListItem[] {
   const query = filters.search.trim().toLocaleLowerCase()
-  return accounts.filter(account =>
-    (!query || account.name.toLocaleLowerCase().includes(query) || String(account.id).includes(query)) &&
-    (!filters.platform || account.platform === filters.platform) &&
-    (!filters.type || account.type === filters.type) &&
-    (!filters.status || account.status === filters.status)
-  ).sort((a, b) => {
+  const planQuery = modelTestPlanKey(query)
+  return accounts.filter(account => {
+    if ((filters.platform && account.platform !== filters.platform) ||
+        (filters.type && account.type !== filters.type) ||
+        (filters.status && account.status !== filters.status)) return false
+    if (!filters.plan && !query) return true
+    const raw = modelTestPlanSource(account)
+    const plan = modelTestPlanKey(platformPlanTypeLabel(account.platform, raw))
+    if (filters.plan && filters.plan !== plan) return false
+    return !query || account.name.toLocaleLowerCase().includes(query) || String(account.id).includes(query) ||
+      (!!planQuery && (plan.includes(planQuery) || normalizePlanType(raw).includes(planQuery)))
+  }).sort((a, b) => {
     const aJob = latest.get(a.id)
     const bJob = latest.get(b.id)
     return (aJob && bJob ? compareModelTestTime(bJob.created_at, aJob.created_at) : aJob ? -1 : bJob ? 1 : 0) || a.id - b.id
   })
 }
 
-export function localModelTestOptions(accounts: readonly AccountListItem[]): string[] {
-  const models = new Set(['6a'])
+export function localModelTestOptions(accounts: readonly AccountListItem[], configuredModels: readonly string[] = []): string[] {
+  const configured = [...new Set(configuredModels.filter(isTextTestModel))]
+  const models = new Set(configured)
   for (const account of accounts) {
     const mapping = account.credentials?.model_mapping
     if (mapping && typeof mapping === 'object' && !Array.isArray(mapping)) {
@@ -71,7 +104,7 @@ export function localModelTestOptions(accounts: readonly AccountListItem[]): str
       for (const model of allowed) if (typeof model === 'string' && isTextTestModel(model)) models.add(model)
     }
   }
-  return ['6a', ...[...models].filter(model => model !== '6a').sort()]
+  return [...configured, ...[...models].filter(model => !configured.includes(model)).sort()]
 }
 
 export function snapshotUsagePercent(account: AccountListItem, window: '5h' | '7d', now: number): number | null {

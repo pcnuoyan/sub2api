@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AccountListItem } from '@/types'
 import type { ModelTestJob } from '@/api/admin/accountModelTest'
-import { isActiveModelTest, snapshotBillingRate, snapshotUsagePercent } from '@/utils/accountModelTest'
+import { isActiveModelTest, modelTestPlanLabel, snapshotBillingRate, snapshotUsagePercent } from '@/utils/accountModelTest'
 import ModelTestResult from './ModelTestResult.vue'
 
 const { account, job, now, pending, disabled } = defineProps<{ account: AccountListItem; job?: ModelTestJob; now: number; pending: boolean; disabled: boolean }>()
@@ -12,10 +12,7 @@ const { t } = useI18n()
 const active = computed(() => !!job && isActiveModelTest(job))
 const unsupported = computed(() => ['typesafe', 'sora'].includes(account.platform.toLowerCase()))
 const unavailable = computed(() => unsupported.value ? t('admin.accountModelTest.unsupportedAccount') : '')
-const plan = computed(() => {
-  const value = account.credentials?.plan_type || account.parent_plan_type || account.extra?.subscription_tier
-  return typeof value === 'string' && value.trim() ? value : '—'
-})
+const plan = computed(() => modelTestPlanLabel(account) || '—')
 const authMode = computed(() => {
   if (account.platform !== 'openai' || account.type !== 'oauth') return ''
   const mode = String(account.credentials?.auth_mode ?? '').toLowerCase()

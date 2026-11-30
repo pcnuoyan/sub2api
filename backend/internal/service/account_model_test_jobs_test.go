@@ -25,6 +25,7 @@ type modelTestMemoryRepo struct {
 	ownerLost               bool
 	waitForSaveCancellation bool
 	saveCalls               int
+	readCalls               int
 }
 
 func newModelTestMemoryRepo() *modelTestMemoryRepo {
@@ -32,7 +33,10 @@ func newModelTestMemoryRepo() *modelTestMemoryRepo {
 }
 
 func (r *modelTestMemoryRepo) RecoverInterrupted(context.Context) error { return nil }
-func (r *modelTestMemoryRepo) Close() error                             { return nil }
+func (r *modelTestMemoryRepo) ListPresets(context.Context) ([]AccountModelTestPreset, error) {
+	return []AccountModelTestPreset{}, nil
+}
+func (r *modelTestMemoryRepo) Close() error { return nil }
 func (r *modelTestMemoryRepo) CheckOwner(context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -76,6 +80,7 @@ func (r *modelTestMemoryRepo) SaveResults(ctx context.Context, adminID int64, jo
 func (r *modelTestMemoryRepo) ListResults(_ context.Context, adminID int64) (*AccountModelTestResults, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.readCalls++
 	if r.failRead {
 		return nil, errors.New("read unavailable")
 	}
@@ -230,6 +235,9 @@ func TestAccountModelTestClearCancelsAndBlocksOldImport(t *testing.T) {
 	<-started
 	watermark, err := svc.Clear(context.Background(), 1)
 	require.NoError(t, err)
+	jobs, err := svc.ListJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Empty(t, jobs, "清空后仍在退出的任务必须隐藏")
 	close(release)
 	waitModelTestIdle(t, svc)
 	data, err := svc.ListResults(context.Background(), 1)
@@ -243,6 +251,50 @@ func TestAccountModelTestClearCancelsAndBlocksOldImport(t *testing.T) {
 	data, err = svc.Import(context.Background(), 1, []AccountModelTestJob{*job})
 	require.NoError(t, err)
 	require.Empty(t, data.Results)
+}
+
+// TestAccountModelTestJobsAvoidsHistoricalRead 轮询只返回当前进程任务和近期结果，并保留未入库的取消结果。
+func TestAccountModelTestJobsAvoidsHistoricalRead(t *testing.T) {
+	repo := newModelTestMemoryRepo()
+	repo.results[1] = map[int64]AccountModelTestJob{99: {ID: uuid.NewString(), AccountID: 99, CreatedAt: time.Now().Add(-time.Hour), Status: "success", ResponseText: "数据库历史"}}
+	started := make(chan struct{})
+	svc := newModelTestService(t, repo, func(ctx context.Context, _ int64, _, _, _ string) (*ScheduledTestResult, error) {
+		close(started)
+		<-ctx.Done()
+		return &ScheduledTestResult{Status: "failed", ResponseText: "取消前的回答"}, ctx.Err()
+	})
+	jobs, err := svc.ListJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Empty(t, jobs, "历史结果由独立结果接口读取")
+	job, err := svc.Create(context.Background(), 1, modelTestInput(1))
+	require.NoError(t, err)
+	<-started
+	repo.mu.Lock()
+	repo.failSave, repo.failRead = true, true
+	repo.mu.Unlock()
+	_, err = svc.Cancel(1, job.ID)
+	require.NoError(t, err)
+	jobs, err = svc.ListJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1, "取消时 active 与 recent 中的同一任务只能出现一次")
+	waitModelTestIdle(t, svc)
+	jobs, err = svc.ListJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.Equal(t, "cancelled", jobs[0].Status)
+	require.Equal(t, "取消前的回答", jobs[0].ResponseText)
+	require.False(t, jobs[0].Persisted)
+	other, err := svc.ListJobs(context.Background(), 2)
+	require.NoError(t, err)
+	require.Empty(t, other)
+	_, err = svc.Clear(context.Background(), 1)
+	require.NoError(t, err)
+	jobs, err = svc.ListJobs(context.Background(), 1)
+	require.NoError(t, err)
+	require.Empty(t, jobs)
+	repo.mu.Lock()
+	defer repo.mu.Unlock()
+	require.Zero(t, repo.readCalls, "任务轮询不能触发持久历史查询")
 }
 
 func TestAccountModelTestCancellationPreservesPartialResponse(t *testing.T) {
