@@ -671,6 +671,41 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/request-records',
+    name: 'AdminRequestRecords',
+    component: () => import('@/features/request-records/RequestRecordsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Content Records',
+      titleKey: 'requestRecords.title',
+      descriptionKey: 'requestRecords.description'
+    },
+    children: [{
+      path: 'turns/:turnId',
+      name: 'AdminRequestTurnDetail',
+      component: () => import('@/features/request-records/RequestTurnDetailView.vue'),
+      meta: {
+        requiresAuth: true,
+        requiresAdmin: true,
+        title: 'Question Details',
+        titleKey: 'requestRecords.turnDetailTitle',
+        descriptionKey: 'requestRecords.description'
+      }
+    }, {
+      path: ':id',
+      name: 'AdminRequestRecordDetail',
+      component: () => import('@/features/request-records/RequestRecordDetailView.vue'),
+      meta: {
+        requiresAuth: true,
+        requiresAdmin: true,
+        title: 'Content Details',
+        titleKey: 'requestRecords.detailTitle',
+        descriptionKey: 'requestRecords.description'
+      }
+    }]
+  },
+  {
     path: '/admin/affiliates',
     redirect: '/admin/affiliates/invites'
   },
