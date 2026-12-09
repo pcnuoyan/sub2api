@@ -33,6 +33,8 @@ type openAIWSClientFrameConn struct {
 	// Upstream reports its own catalog ETag; clients compare it with the ETag
 	// of the manifest the gateway served them.
 	rewriteModelsETag func([]byte) []byte
+	// observeClientMessage 仅在最终字节成功写出后调用。
+	observeClientMessage func([]byte)
 }
 
 // openAIWSPolicyEnforcingFrameConn wraps a client-side FrameConn and runs
@@ -664,7 +666,11 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			payload = rewritten
 		}
 	}
-	return c.conn.Write(ctx, msgType, payload)
+	err := c.conn.Write(ctx, msgType, payload)
+	if err == nil && c.observeClientMessage != nil && (msgType == coderws.MessageText || msgType == coderws.MessageBinary) {
+		c.observeClientMessage(payload)
+	}
+	return err
 }
 
 func (c *openAIWSClientFrameConn) Close() error {
@@ -987,6 +993,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
 		},
 	}
+	if hooks != nil {
+		clientFrameConn.observeClientMessage = hooks.ClientMessage
+	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
 		// 注意线程安全：filter 仅在 runClientToUpstream 这一条
@@ -994,6 +1003,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		// capturedSessionModel 的读写都发生在该 goroutine 内，因此无需
 		// 加锁/原子化。
 		filter: func(msgType coderws.MessageType, payload []byte) (out []byte, blocked *OpenAIFastBlockedError, filterErr error) {
+			// 后续改写都返回新报文；保留原帧只供本次调用中的白名单采集，不挂到会话。
+			clientPayload := payload
 			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
 				return payload, nil, nil
 			}
@@ -1076,6 +1087,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					if err := hooks.BeforeRequest(turnNo, payload, requestModelForThisFrame); err != nil {
 						return payload, nil, err
 					}
+				}
+				if hooks != nil && hooks.ClientRequest != nil {
+					hooks.ClientRequest(turnNo, clientPayload, requestModelForThisFrame)
 				}
 				if hooks != nil && hooks.BeforeTurn != nil {
 					if err := hooks.BeforeTurn(turnNo); err != nil {

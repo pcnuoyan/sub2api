@@ -522,7 +522,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
 		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
-		return clientConn.Write(writeCtx, coderws.MessageText, message)
+		err := clientConn.Write(writeCtx, coderws.MessageText, message)
+		if err == nil && hooks != nil && hooks.ClientMessage != nil {
+			hooks.ClientMessage(message)
+		}
+		return err
 	}
 
 	readClientMessage := func() ([]byte, error) {
@@ -633,6 +637,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
 					return err
 				}
+			}
+			if turn > 1 && hooks != nil && hooks.ClientRequest != nil {
+				hooks.ClientRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel)
 			}
 			if hooks != nil && hooks.BeforeTurn != nil {
 				if err := hooks.BeforeTurn(turn); err != nil {
@@ -1674,6 +1681,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if err := hooks.BeforeRequest(turn, currentClientPayload, currentOriginalModel); err != nil {
 				return err
 			}
+		}
+		if turn > 1 && !skipBeforeTurn && hooks != nil && hooks.ClientRequest != nil {
+			hooks.ClientRequest(turn, currentClientPayload, currentOriginalModel)
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
 			if err := hooks.BeforeTurn(turn); err != nil {

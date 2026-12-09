@@ -148,7 +148,9 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 
 	serverErrCh := make(chan error, 1)
 	turnTerminalCh := make(chan string, 2)
+	visibleMessages := make(chan string, 3)
 	hooks := &OpenAIWSIngressHooks{
+		ClientMessage: func(payload []byte) { visibleMessages <- string(payload) },
 		AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) {
 			if turnErr == nil && result != nil {
 				turnTerminalCh <- result.UpstreamTerminalEvent
@@ -227,6 +229,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	require.Equal(t, "resp_ingress_turn_2", gjson.GetBytes(secondTurnEvent, "response.id").String())
 	require.Equal(t, "response.completed", <-turnTerminalCh, "首轮 turn 应保留成功终态")
 	require.Equal(t, "response.completed", <-turnTerminalCh, "第二轮 turn 应保留成功终态")
+	for _, visible := range [][]byte{firstTurnImageEvent, firstTurnEvent, secondTurnEvent} {
+		select {
+		case captured := <-visibleMessages:
+			require.Equal(t, string(visible), captured, "采集钩子必须收到最终客户端字节")
+		case <-time.After(3 * time.Second):
+			t.Fatal("已写出的客户端消息未触发内容观察")
+		}
+	}
 
 	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 

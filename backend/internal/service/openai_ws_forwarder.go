@@ -264,6 +264,10 @@ type OpenAIWSIngressHooks struct {
 	TurnStarted             func(turn int, startedAt time.Time)
 	BeforeTurn              func(turn int) error
 	BeforeRequest           func(turn int, payload []byte, originalModel string) error
+	// ClientMessage 只观察已成功发给客户端的最终字节，不参与转发决策。
+	ClientMessage func(payload []byte)
+	// ClientRequest 观察准入校验通过的后续轮原帧，独立于策略改写和安全审核报文。
+	ClientRequest func(turn int, payload []byte, originalModel string)
 	// MapRequestModel resolves the current turn's client model to the model
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)
