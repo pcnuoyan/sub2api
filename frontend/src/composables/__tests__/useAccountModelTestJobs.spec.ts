@@ -104,6 +104,28 @@ describe('后台账号测试生命周期', () => {
     expect(state.latest.value.size).toBe(0)
   })
 
+  it('导入后保留其他题目的在途任务，清空及切换管理员不会残留题目记录', async () => {
+    const saved = result({ id: 'saved', status: 'success', prompt_key: 'candy', created_at: '2026-11-24T02:00:00Z' })
+    const active = result({ id: 'new', preset_key: 'svg', prompt_key: 'custom' })
+    api.listJobs.mockResolvedValueOnce([active])
+    api.importResults.mockResolvedValueOnce({ cleared_at: null, results: [saved] })
+    setup()
+    await flushPromises()
+    expect(await state.importResults([saved])).toBe(true)
+    expect(state.latest.value.get(1)?.id).toBe('new')
+    expect(state.activeCount.value).toBe(1)
+    expect(state.byTopic.value.get('candy')?.get(1)?.id).toBe('saved')
+    expect(state.byTopic.value.get('svg')?.get(1)?.id).toBe('new')
+    await state.clear()
+    expect(state.byTopic.value.size).toBe(0)
+    api.getResults.mockResolvedValueOnce({ results: [saved], cleared_at: '2026-11-24T04:00:00Z' })
+    await state.refresh()
+    expect(state.byTopic.value.size).toBe(0)
+    adminId.value = 43
+    await flushPromises()
+    expect(state.byTopic.value.size).toBe(0)
+  })
+
   it('服务端读取失败显示错误并保留已恢复的结果', async () => {
     api.listJobs.mockResolvedValue([result({ status: 'success', response_text: '9', persisted: false })])
     setup()

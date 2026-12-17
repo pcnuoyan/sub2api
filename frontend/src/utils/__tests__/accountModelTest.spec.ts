@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountListItem } from '@/types'
 import type { ModelTestJob } from '@/api/admin/accountModelTest'
-import { filterAndSortTestAccounts, isTextTestModel, latestModelTests, localModelTestOptions, modelTestPlanLabel, modelTestPlanOptions, MODEL_TEST_MAX_RESPONSE_BYTES, MODEL_TEST_PAGE_SIZE, snapshotBillingRate, snapshotUsagePercent } from '../accountModelTest'
+import { accountExpiry, firstModelTestExpiryAt, subscriptionExpiry, modelTestKind, filterAndSortTestAccounts, isTextTestModel, latestModelTests, localModelTestOptions, modelTestPlanLabel, modelTestPlanOptions, MODEL_TEST_MAX_RESPONSE_BYTES, MODEL_TEST_PAGE_SIZE, snapshotBillingRate, snapshotUsagePercent } from '../accountModelTest'
 import { createModelTestArchive, MODEL_TEST_IMPORT_MAX_BYTES, parseModelTestArchive, splitModelTestImport } from '../accountModelTestArchive'
 import { buildModelTestPreview, MODEL_TEST_PREVIEW_CSP } from '../accountModelTestPreview'
 
@@ -14,11 +14,11 @@ function job(extra: Partial<ModelTestJob> = {}): ModelTestJob {
 }
 
 describe('账号模型测试数据', () => {
-  it('先全局按最新结果排序，再进行 25 条分页，且筛选账号 ID', () => {
+  it('先全局按最新结果排序，再进行默认分页，且筛选账号 ID', () => {
     const accounts = Array.from({ length: 40 }, (_, index) => account(index + 1))
     const latest = latestModelTests([job()])
     const filters = { search: '', platform: '', type: '', status: '', plan: '' }
-    expect(filterAndSortTestAccounts(accounts, latest, filters).slice(0, 25)[0].id).toBe(30)
+    expect(filterAndSortTestAccounts(accounts, latest, filters).slice(0, MODEL_TEST_PAGE_SIZE)[0].id).toBe(30)
     expect(filterAndSortTestAccounts(accounts, latest, { ...filters, search: '30' }).map(item => item.id)).toEqual([30])
     expect(filterAndSortTestAccounts(accounts, latest, { ...filters, status: 'inactive' })).toEqual([])
   })
@@ -33,7 +33,7 @@ describe('账号模型测试数据', () => {
     expect(latestModelTests(Array.from({ length: 520 }, (_, index) => job({ id: String(index), account_id: index + 1 }))).size).toBe(500)
   })
 
-  it.each(['gpt-image-1', 'sora-2', 'dall-e-3', 'whisper-1', 'tts-1', 'gpt-realtime', 'text-embedding-3-small', 'grok-imagine', 'typesafe'])('拒绝非文本模型 %s', model => {
+  it.each(['gpt-image-1', 'sora-2', 'dall-e-3', 'whisper-1', 'tts-1', 'gpt-realtime', 'text-embedding-3-small', 'grok-imagine', 'typesafe', 'cogview-3', 'cogvideo', 'seedream-4', 'embed-v4', 'jev-latest', 'text-*'])('拒绝非文本模型 %s', model => {
     expect(isTextTestModel(model)).toBe(false)
   })
 
@@ -41,6 +41,73 @@ describe('账号模型测试数据', () => {
     expect(localModelTestOptions([])).toEqual([])
     expect(localModelTestOptions([account(1, { credentials: { model_mapping: { 'my-text': 'gpt-5', 'gpt-image-1': 'x', '*': 'y' }, allowed_models: ['6a', 'my-text', 'claude-sonnet'] } })])).toEqual(['6a', 'claude-sonnet', 'my-text'])
     expect(localModelTestOptions([account(1, { credentials: { allowed_models: ['text-b', 'text-a'] } })], ['text-b', 'custom-model', 'text-b', 'gpt-image-1'])).toEqual(['text-b', 'custom-model', 'text-a'])
+  })
+
+  it('账户有效期按账号 Unix 秒计算，而不是凭据有效期，七天边界和过期时刻精确区分', () => {
+    const now = new Date(2026, 11, 17, 9, 0).getTime()
+    const at = (seconds: number) => accountExpiry(account(1, { expires_at: now / 1000 + seconds }), now)
+    expect(accountExpiry(account(1, { credentials: { expires_at: 1 }, expires_at: null }), now).state).toBe('unset')
+    expect(at(0).state).toBe('expired')
+    expect(at(1)).toMatchObject({ state: 'soon', days: 0 })
+    expect(at(86400 * 7)).toMatchObject({ state: 'soon', days: 7 })
+    expect(at(86400 * 7 + 1).state).toBe('valid')
+  })
+
+  it('订阅使用自身或父账号的到期日，忽略 OAuth 令牌时间，临界点按实际时区计算', () => {
+    const now = Date.parse('2026-12-17T02:00:00Z')
+    const parent = { parent_plan_type: 'promax', parent_subscription_expires_at: '2027-01-01T00:00:00Z' }
+    const paid = (value: unknown) => account(64, { ...parent, credentials: { plan_type: 'promax', subscription_expires_at: value, expires_at: 1 } })
+    const self = paid('2026-12-24T10:00:00+08:00')
+    expect(subscriptionExpiry(self, now)).toMatchObject({ state: 'soon', days: 7, at: now + 7 * 86400000 })
+    expect(subscriptionExpiry(self, now - 1).state).toBe('valid')
+    expect(subscriptionExpiry(self, now + 7 * 86400000).state).toBe('expired')
+    expect(accountExpiry(self, now).state).toBe('unset')
+    for (const value of [undefined, '   ', 'bad-date', '0', 123]) {
+      expect(subscriptionExpiry(paid(value), now).at).toBe(Date.parse(parent.parent_subscription_expires_at))
+    }
+    expect(subscriptionExpiry(account(68, parent), now).at).toBe(Date.parse(parent.parent_subscription_expires_at))
+  })
+
+  it.each(['Free', 'basic', 'X-Basic'])('%s 不因残留的订阅日期被误判为过期，仍保留独立的账户限制', plan => {
+    const now = Date.parse('2026-12-17T02:00:00Z')
+    const free = account(1, { credentials: { plan_type: plan, subscription_expires_at: '2026-12-01T00:00:00Z' }, parent_subscription_expires_at: '2026-11-01T00:00:00Z' })
+    expect(subscriptionExpiry(free, now).state).toBe('unset')
+    expect(firstModelTestExpiryAt(free)).toBeNull()
+    expect(firstModelTestExpiryAt({ ...free, expires_at: now / 1000 })).toBe(now)
+  })
+
+  it('系统和订阅到期时间按较早日期排序，无效或缺失排在最后', () => {
+    const credentials = { plan_type: 'plus', subscription_expires_at: '2027-01-16T12:00:00Z' }
+    const accounts = [account(1, { expires_at: -1, credentials: { plan_type: 'pro', subscription_expires_at: 'bad' } }),
+      account(2, { credentials, expires_at: Date.parse('2027-01-20T00:00:00Z') / 1000 }),
+      account(3, { credentials, expires_at: Date.parse('2026-12-25T00:00:00Z') / 1000 }),
+      account(4, { parent_plan_type: 'pro', parent_subscription_expires_at: '2027-01-01T00:00:00Z' })]
+    const sorted = filterAndSortTestAccounts(accounts, new Map(), { platform: '', type: '', plan: '', search: '', status: '' }, 'expiry')
+    expect(sorted.map(item => item.id)).toEqual([3, 4, 2, 1])
+  })
+
+  it('只有有效用量参与排序，0% 排在缺失和失效的用量前', () => {
+    const accounts = [account(1), account(2, { extra: { codex_7d_used_percent: 0 } }), account(3, { extra: { codex_7d_used_percent: 99, codex_7d_reset_at: 1234 } }), account(4, { extra: { codex_7d_used_percent: 20 } })]
+    const sorted = filterAndSortTestAccounts(accounts, new Map(), { platform: '', type: '', plan: '', search: '', status: '' }, 'usage', 1234000)
+    expect(sorted.map(item => item.id)).toEqual([4, 2, 1, 3])
+  })
+
+  it('根据题面和真实内容区分关系图、动画、静态 SVG 与文本，不改变协议类型', () => {
+    expect(modelTestKind(job({ prompt: '请画一张 ER 图' }))).toBe('diagram')
+    expect(modelTestKind(job({ prompt: '给我一张 SVG 图' }))).toBe('svg')
+    expect(modelTestKind(job({ response_text: '<svg><circle /></svg>' }))).toBe('svg')
+    expect(modelTestKind(job({ response_text: '<svg><animateTransform /></svg>' }))).toBe('animation')
+    expect(modelTestKind(job({ prompt_key: 'pelican' }))).toBe('animation')
+    expect(modelTestKind(job())).toBe('text')
+  })
+
+  it('静态查看移除 SMIL 并停用 CSS 动画，不开放脚本或外部资源', () => {
+    const source = '<svg><circle r="2"><animateTransform attributeName="transform" type="rotate"/><animateMotion path="M0,0L5,5"/><animate attributeName="r"/></circle></svg>'
+    expect(buildModelTestPreview(source)).toContain('<animateTransform')
+    const still = buildModelTestPreview(source, true)
+    expect(still).not.toMatch(/<animate/i)
+    expect(still).toContain('animation:none!important')
+    expect(still).toContain(MODEL_TEST_PREVIEW_CSP)
   })
 
   it('区分缺失、真实零值、过期用量', () => {

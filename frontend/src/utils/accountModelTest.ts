@@ -1,8 +1,9 @@
 import type { AccountListItem } from '@/types'
-import type { ModelTestJob } from '@/api/admin/accountModelTest'
+import type { ModelTestDraft, ModelTestJob } from '@/api/admin/accountModelTest'
 import { normalizePlanType, platformPlanTypeLabel } from '@/utils/planType'
 
-export const MODEL_TEST_PAGE_SIZE = 25
+export const MODEL_TEST_PAGE_SIZES = [4, 8, 12, 16, 24, 50]
+export const MODEL_TEST_PAGE_SIZE = MODEL_TEST_PAGE_SIZES[0]
 export const MODEL_TEST_MAX_PROMPT_BYTES = 16384
 export const MODEL_TEST_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 export const MODEL_TEST_MAX_EXPECTED_ANSWER_BYTES = 4096
@@ -13,7 +14,10 @@ export function isActiveModelTest(job: Pick<ModelTestJob, 'status'>): boolean {
 }
 
 export function isTextTestModel(model: string): boolean {
-  return !!model.trim() && !/\s/.test(model.trim()) && new TextEncoder().encode(model.trim()).length <= 200 && !/(?:typesafe|sora|dall[ -]?e|whisper|transcrib|veo|(?:^|[-_/.])(?:image|imagen|video|audio|tts|stt|realtime|embedding|embeddings|rerank|vision-only)(?:$|[-_/.])|grok-imagine|seedance|stable-diffusion)/i.test(model)
+  const id = model.trim()
+  // 与服务端文本生成校验保持一致，排除目录中的图像、音视频及非生成类模型。
+  if (!id || /[\s*\p{Cc}]/u.test(id) || new TextEncoder().encode(id).length > 200) return false
+  return !/(?:typesafe|sora|dall[ -]?e|whisper|transcri|veo|image|imagine|video|audio|voice|tts|stt|realtime|embed|rerank|vision-only|cogview|seedance|seedream|stable-diffusion|flux|sdxl|speech|music|system-?one|^jev-latest$)/i.test(id)
 }
 
 export function compareModelTestTime(left: string, right: string): number {
@@ -35,6 +39,77 @@ export function latestModelTests(jobs: readonly ModelTestJob[], clearedAt: strin
   }
   let completed = 0
   return new Map([...latest.entries()].sort(([, a], [, b]) => compareModelTestTime(b.created_at, a.created_at)).filter(([, job]) => isActiveModelTest(job) || ++completed <= 500))
+}
+
+// preset_key 区分同种执行协议下的不同题目，旧记录只有 prompt_key。
+export function modelTestTopic(job: Pick<ModelTestDraft, 'preset_key' | 'prompt_key'>) {
+  return job.preset_key || job.prompt_key
+}
+
+export function modelTestKind(question: Pick<ModelTestDraft, 'prompt_key' | 'prompt'> & { response_text?: string }) {
+  if (question.prompt_key === 'pelican') return 'animation'
+  if (question.prompt_key === 'candy') return 'text'
+  // 仅用于选择展示方式，不改变提交的执行类型；非 SVG 回答仍可查看原文。
+  if (/\bER(?:D|Diagram)?\b|E-R\s*图|实体[\s-]*关系图/i.test(question.prompt)) return 'diagram'
+  if (/\bsvg\b/i.test(question.prompt) || /<svg\b/i.test(question.response_text ?? '')) {
+    return /动画|\banimat(?:e|ion|ed)\b/i.test(question.prompt) || /<animate|@keyframes/i.test(question.response_text ?? '') ? 'animation' : 'svg'
+  }
+  return 'text'
+}
+
+export type ModelTestKind = ReturnType<typeof modelTestKind>
+export type ModelTestSort = 'recent' | 'expiry' | 'usage'
+export type ModelTestScope = 'all' | 'soon' | 'expired'
+
+const DAY_MS = 86_400_000
+
+// 系统账户的截止时间可限制新测试；credentials.expires_at 是 OAuth 凭据有效期，不能混用。
+function accountExpiryAt(account: AccountListItem) {
+  const at = (account.expires_at ?? 0) * 1000
+  return at > 0 && Number.isFinite(new Date(at).getTime()) ? at : null
+}
+
+function subscriptionExpiryAt(account: AccountListItem) {
+  // 与账号管理的套餐徽标一致：免费档不展示残留的旧订阅时间，影子账号可继承父账号订阅。
+  const plan = normalizePlanType(modelTestPlanSource(account))
+  if (!plan || ['free', 'basic', 'xbasic'].includes(plan)) return null
+  for (const value of [account.credentials?.subscription_expires_at, account.parent_subscription_expires_at]) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(value.trim())) continue
+    const at = Date.parse(value.trim())
+    if (Number.isFinite(at) && at > 0) return at
+  }
+  return null
+}
+
+// 两个日期都存在时，分组和排序按先到期的那一项，避免掩盖较早的系统限制。
+export function firstModelTestExpiryAt(account: AccountListItem) {
+  const local = accountExpiryAt(account)
+  const subscription = subscriptionExpiryAt(account)
+  if (local === null || subscription === null) return local ?? subscription
+  return Math.min(local, subscription)
+}
+
+export function modelTestExpiryState(at: number | null, now: number) {
+  if (at === null) return 'unset'
+  if (at <= now) return 'expired'
+  return at - now <= 7 * DAY_MS ? 'soon' : 'valid'
+}
+
+function expiryDetails(at: number | null, now: number) {
+  const state = modelTestExpiryState(at, now)
+  if (at === null) return { state, at, days: 0 } as const
+  const remaining = at - now
+  const days = remaining <= 0 || (remaining < DAY_MS && new Date(at).toDateString() === new Date(now).toDateString())
+    ? 0 : Math.ceil(remaining / DAY_MS)
+  return { state, at, days } as const
+}
+
+export function accountExpiry(account: AccountListItem, now: number) {
+  return expiryDetails(accountExpiryAt(account), now)
+}
+
+export function subscriptionExpiry(account: AccountListItem, now: number) {
+  return expiryDetails(subscriptionExpiryAt(account), now)
 }
 
 export interface ModelTestAccountFilters {
@@ -69,10 +144,10 @@ export function modelTestPlanOptions(accounts: readonly AccountListItem[]): { va
   return Array.from(choices, ([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
 }
 
-export function filterAndSortTestAccounts(accounts: readonly AccountListItem[], latest: ReadonlyMap<number, ModelTestJob>, filters: ModelTestAccountFilters): AccountListItem[] {
+export function filterAndSortTestAccounts(accounts: readonly AccountListItem[], latest: ReadonlyMap<number, ModelTestJob>, filters: ModelTestAccountFilters, sort: ModelTestSort = 'recent', now = Date.now()): AccountListItem[] {
   const query = filters.search.trim().toLocaleLowerCase()
   const planQuery = modelTestPlanKey(query)
-  return accounts.filter(account => {
+  const matches = accounts.filter(account => {
     if ((filters.platform && account.platform !== filters.platform) ||
         (filters.type && account.type !== filters.type) ||
         (filters.status && account.status !== filters.status)) return false
@@ -82,7 +157,21 @@ export function filterAndSortTestAccounts(accounts: readonly AccountListItem[], 
     if (filters.plan && filters.plan !== plan) return false
     return !query || account.name.toLocaleLowerCase().includes(query) || String(account.id).includes(query) ||
       (!!planQuery && (plan.includes(planQuery) || normalizePlanType(raw).includes(planQuery)))
-  }).sort((a, b) => {
+  })
+  const sortValues = new Map<number, number>()
+  if (sort === 'usage') {
+    for (const account of matches) sortValues.set(account.id, snapshotUsagePercent(account, '7d', now) ?? -1)
+  } else if (sort === 'expiry') {
+    for (const account of matches) sortValues.set(account.id, firstModelTestExpiryAt(account) ?? Infinity)
+  }
+  return matches.sort((a, b) => {
+    if (sort === 'expiry') {
+      const expiry = (sortValues.get(a.id) ?? Infinity) - (sortValues.get(b.id) ?? Infinity)
+      if (expiry) return expiry
+    } else if (sort === 'usage') {
+      const usage = (sortValues.get(b.id) ?? -1) - (sortValues.get(a.id) ?? -1)
+      if (usage) return usage
+    }
     const aJob = latest.get(a.id)
     const bJob = latest.get(b.id)
     return (aJob && bJob ? compareModelTestTime(bJob.created_at, aJob.created_at) : aJob ? -1 : bJob ? 1 : 0) || a.id - b.id
@@ -93,10 +182,11 @@ export function localModelTestOptions(accounts: readonly AccountListItem[], conf
   const configured = [...new Set(configuredModels.filter(isTextTestModel))]
   const models = new Set(configured)
   for (const account of accounts) {
+    if (account.platform === 'typesafe' || account.platform === 'sora') continue
     const mapping = account.credentials?.model_mapping
     if (mapping && typeof mapping === 'object' && !Array.isArray(mapping)) {
       for (const model of Object.keys(mapping)) {
-        if (!model.includes('*') && isTextTestModel(model)) models.add(model)
+        if (isTextTestModel(model)) models.add(model)
       }
     }
     const allowed = account.credentials?.allowed_models
@@ -104,7 +194,7 @@ export function localModelTestOptions(accounts: readonly AccountListItem[], conf
       for (const model of allowed) if (typeof model === 'string' && isTextTestModel(model)) models.add(model)
     }
   }
-  return [...configured, ...[...models].filter(model => !configured.includes(model)).sort()]
+  return [...configured, ...[...models].slice(configured.length).sort()]
 }
 
 export function snapshotUsagePercent(account: AccountListItem, window: '5h' | '7d', now: number): number | null {

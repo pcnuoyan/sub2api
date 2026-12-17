@@ -1,10 +1,12 @@
 import { computed, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import { accountModelTestAPI, type ModelTestJob, type ModelTestRequest } from '@/api/admin/accountModelTest'
-import { compareModelTestTime, isActiveModelTest, latestModelTests, modelTestError } from '@/utils/accountModelTest'
+import { compareModelTestTime, isActiveModelTest, latestModelTests, modelTestError, modelTestTopic } from '@/utils/accountModelTest'
 import { modelTestLegacyKey, parseModelTestArchive, splitModelTestImport } from '@/utils/accountModelTestArchive'
 
 export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined>>) {
+  const saved = shallowRef<ModelTestJob[]>([])
   const jobs = shallowRef<ModelTestJob[]>([])
+  const records = computed(() => [...saved.value, ...jobs.value])
   const clearedAt = shallowRef<string | null>(null)
   const ready = shallowRef(false)
   const loading = shallowRef(false)
@@ -18,7 +20,23 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let migrationChecked = false
 
-  const latest = computed(() => latestModelTests(jobs.value, clearedAt.value))
+  const latest = computed(() => latestModelTests(records.value, clearedAt.value))
+  // 先按题目分组再按账号取最新；另一道题的运行状态仍由全局 latest 控制。
+  const byTopic = computed(() => {
+    const groups = new Map<string, ModelTestJob[]>()
+    for (const job of records.value) {
+      const key = modelTestTopic(job)
+      const group = groups.get(key) ?? []
+      group.push(job)
+      groups.set(key, group)
+    }
+    const topics = new Map<string, Map<number, ModelTestJob>>()
+    for (const [key, group] of groups) {
+      const latestForTopic = latestModelTests(group, clearedAt.value)
+      if (latestForTopic.size) topics.set(key, latestForTopic)
+    }
+    return topics
+  })
   const activeCount = computed(() => [...latest.value.values()].filter(isActiveModelTest).length)
   const unsavedCount = computed(() => [...latest.value.values()].filter(job => !isActiveModelTest(job) && !job.persisted).length)
 
@@ -46,7 +64,8 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
       ])
       if (disposed || current.signal.aborted || version !== generation) return
       clearedAt.value = results.cleared_at
-      jobs.value = [...results.results, ...remoteJobs]
+      saved.value = results.results
+      jobs.value = remoteJobs
       ready.value = true
       error.value = ''
       if (!migrationChecked) {
@@ -123,6 +142,7 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
       if (disposed || owner !== adminId.value) return false
       generation++
       clearedAt.value = result.cleared_at
+      saved.value = []
       jobs.value = []
       try { if (owner) localStorage.removeItem(modelTestLegacyKey(owner)) } catch { /* 浏览器禁用存储时仍以服务端水位为准。 */ }
       error.value = ''
@@ -151,7 +171,8 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
         if (disposed || owner !== adminId.value) return false
         generation++
         clearedAt.value = result.cleared_at
-        jobs.value = [...latestModelTests([...jobs.value, ...result.results], result.cleared_at).values()]
+        // 导入接口回传新的持久结果集，不能因此丢弃其他题目的近期任务。
+        saved.value = result.results
       }
       error.value = ''
       return true
@@ -180,6 +201,7 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
   watch(adminId, () => {
     generation++
     controller?.abort()
+    saved.value = []
     jobs.value = []
     clearedAt.value = null
     ready.value = false
@@ -195,5 +217,5 @@ export function useAccountModelTestJobs(adminId: Readonly<Ref<number | undefined
     // 这里只终止界面读取；后台任务的取消必须由用户点击对应按钮。
   })
 
-  return { latest, activeCount, unsavedCount, ready, loading, error, pendingAccounts, clearing, importing, refresh, start, cancel, clear, importResults }
+  return { latest, byTopic, activeCount, unsavedCount, ready, loading, error, pendingAccounts, clearing, importing, refresh, start, cancel, clear, importResults }
 }

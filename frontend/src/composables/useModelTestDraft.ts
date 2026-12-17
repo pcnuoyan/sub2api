@@ -16,7 +16,11 @@ export function useModelTestDraft(
   const appliedPreset = shallowRef<PresetSnapshot | null>(null)
   let initialized = false
   const selectedPreset = computed(() => appliedPreset.value?.preset_key === draft.value.preset_key ? appliedPreset.value : null)
-  const modelOptions = computed(() => selectedPreset.value ? [selectedPreset.value.model_id, ...selectedPreset.value.model_options] : [])
+  const modelOptions = computed(() => {
+    const all = presets.value.flatMap(item => [item.model_id, ...item.model_options])
+    const current = selectedPreset.value
+    return current ? [current.model_id, ...current.model_options, ...all] : all
+  })
   const reasoningOptions = computed(() => selectedPreset.value?.reasoning_options ?? MODEL_TEST_REASONING)
 
   function emptyDraft(): ModelTestDraft {
