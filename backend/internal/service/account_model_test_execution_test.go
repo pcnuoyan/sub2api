@@ -76,6 +76,22 @@ func TestAccountModelTestPromptAndEffort(t *testing.T) {
 	}
 }
 
+// TestAccountModelTestOfficialResponses 验证官方 API 账号保留自定义题目和推理档位，但不携带 Codex 默认指令。
+func TestAccountModelTestOfficialResponses(t *testing.T) {
+	account := modelTestAccount(PlatformOpenAI)
+	account.Credentials["base_url"] = "https://api.openai.com/v1"
+	svc, upstream, _ := modelTestFixture(account, modelTestResponsesOK)
+
+	result, err := svc.RunModelTestBackground(context.Background(), account.ID, "gpt-5.4", "只回答数字 42", "high")
+	require.NoError(t, err)
+	require.Equal(t, "success", result.Status, result.ErrorMessage)
+	require.Len(t, upstream.requests, 1)
+	require.Empty(t, upstream.requests[0].Header.Get("Originator"))
+	require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists())
+	require.Equal(t, "只回答数字 42", gjson.GetBytes(upstream.lastBody, "input.0.content.0.text").String())
+	require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+}
+
 // TestAccountModelTestUltraNativePayload 验证兼容通道原样发送用户指定模型及 Ultra，不替换为较低推理档位。
 func TestAccountModelTestUltraNativePayload(t *testing.T) {
 	for _, tc := range []struct {
