@@ -150,6 +150,15 @@ apiClient.interceptors.response.use(
         })
       }
 
+      if (status === 403 && apiData.reason === 'ADMIN_MENU_FORBIDDEN') {
+        // 切换账号后抵达的旧请求不能撤销新会话的权限。
+        const token = localStorage.getItem('auth_token')
+        const menuCode = apiData.metadata?.menu_code
+        if (token && originalRequest?.headers?.Authorization === `Bearer ${token}` && typeof menuCode === 'string') {
+          window.dispatchEvent(new CustomEvent('admin-menu-forbidden', { detail: menuCode }))
+        }
+      }
+
       if (status === 423 && apiData.code === 'ADMIN_COMPLIANCE_ACK_REQUIRED') {
         try {
           window.dispatchEvent(new CustomEvent('admin-compliance-required', {

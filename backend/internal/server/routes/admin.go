@@ -113,8 +113,8 @@ func RegisterAdminRoutes(
 
 		// 定时测试计划
 		registerScheduledTestRoutes(admin, h)
-		registerAccountModelTestRoutes(admin, h)
-		registerRequestContentRoutes(admin, h)
+		registerAccountModelTestRoutes(admin, h, settingService)
+		registerRequestContentRoutes(admin, h, settingService)
 
 		// 渠道管理
 		registerChannelRoutes(admin, h)

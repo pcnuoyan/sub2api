@@ -320,6 +320,7 @@ describe('useAuthStore', () => {
     it('管理员用户返回 true', async () => {
       const adminResponse = { ...fakeAuthResponse, user: { ...fakeAdminUser } }
       mockLogin.mockResolvedValue(adminResponse)
+      mockGetCurrentUser.mockResolvedValue({ data: fakeAdminUser })
       const store = useAuthStore()
 
       await store.login({ email: 'admin@example.com', password: '123456' })
@@ -339,6 +340,67 @@ describe('useAuthStore', () => {
     it('未登录时返回 false', () => {
       const store = useAuthStore()
       expect(store.isAdmin).toBe(false)
+    })
+  })
+
+  describe('管理员菜单权限', () => {
+    const adminProfile = { ...fakeAdminUser, admin_menu_permissions: ['request_records', 'account_model_test'] }
+
+    it('管理员登录后立即加载本人授权，缺失或异常时默认拒绝且不持久化权限', async () => {
+      mockLogin.mockResolvedValueOnce({ ...fakeAuthResponse, user: fakeAdminUser })
+      mockGetCurrentUser.mockResolvedValueOnce({ data: adminProfile })
+      const store = useAuthStore()
+      await store.login({ email: fakeAdminUser.email, password: '123456' })
+      expect(await store.checkAdminMenuPermission('request_records')).toBe(true)
+      expect(mockGetCurrentUser).toHaveBeenCalledOnce()
+      expect(JSON.parse(localStorage.getItem('auth_user')!)).not.toHaveProperty('admin_menu_permissions')
+
+      mockGetCurrentUser.mockResolvedValueOnce({ data: fakeAdminUser })
+      await store.refreshUser()
+      expect(store.hasAdminMenuPermission('request_records')).toBe(false)
+      mockGetCurrentUser.mockResolvedValueOnce({ data: { ...adminProfile, admin_menu_permissions: 'request_records' } })
+      await store.refreshUser()
+      expect(store.hasAdminMenuPermission('request_records')).toBe(false)
+
+      mockGetCurrentUser.mockResolvedValueOnce({ data: adminProfile })
+      await store.refreshUser()
+      mockGetCurrentUser.mockRejectedValueOnce(new Error('offline'))
+      await expect(store.refreshUser()).rejects.toThrow('offline')
+      expect(store.hasAdminMenuPermission('account_model_test')).toBe(false)
+      expect(store.isAuthenticated).toBe(true)
+    })
+
+    it('切换账号时丢弃旧会话的用户信息和授权', async () => {
+      const store = useAuthStore()
+      let finish!: (data: unknown) => void
+      mockGetCurrentUser.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      mockLogin2FA.mockResolvedValueOnce({ ...fakeAuthResponse, user: fakeAdminUser })
+      await store.login2FA('temp', '123456')
+      const oldCheck = store.checkAdminMenuPermission('request_records')
+
+      mockGetCurrentUser.mockResolvedValueOnce({ data: { ...adminProfile, id: 7, admin_menu_permissions: ['account_model_test'] } })
+      await store.setToken('other-session')
+      finish({ data: adminProfile })
+      expect(await oldCheck).toBe(false)
+      expect(store.user?.id).toBe(7)
+      expect(store.hasAdminMenuPermission('request_records')).toBe(false)
+      expect(store.hasAdminMenuPermission('account_model_test')).toBe(true)
+      mockGetCurrentUser.mockResolvedValueOnce({ data: { ...adminProfile, role: 'user' } })
+      await store.refreshUser()
+      expect(store.hasAdminMenuPermission('account_model_test')).toBe(false)
+    })
+
+    it('撤权后旧刷新不得恢复权限，其他已授权菜单不受影响', async () => {
+      const store = useAuthStore()
+      mockGetCurrentUser.mockResolvedValue({ data: adminProfile })
+      await store.setToken('admin-session')
+      const refreshing = store.refreshUser()
+      store.revokeAdminMenuPermission('request_records')
+      await refreshing
+      expect(store.hasAdminMenuPermission('request_records')).toBe(false)
+      expect(store.hasAdminMenuPermission('account_model_test')).toBe(true)
+      await store.logout()
+      expect(store.adminMenuAccess).toBeNull()
     })
   })
 

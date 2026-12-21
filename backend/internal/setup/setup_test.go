@@ -596,7 +596,8 @@ func TestBootstrapAdminUserCreatesAdminWithGeneratedCredentials(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	expectAdminBootstrapCounts(mock, 0, 0)
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users")).
+	// 初始管理员与白名单必须原子写入，两个菜单均使用数据库返回的实际 ID。
+	mock.ExpectExec(`WITH initial_admin AS .*INSERT INTO users .*RETURNING id.*INSERT INTO settings .*'admin_menu_permissions'.*'request_records', ARRAY\[id\], 'account_model_test', ARRAY\[id\].*FROM initial_admin ON CONFLICT \(key\) DO NOTHING.*INSERT INTO setting_docs`).
 		WithArgs(
 			sqlmock.AnyArg(), sqlmock.AnyArg(), service.RoleAdmin, sqlmock.AnyArg(),
 			sqlmock.AnyArg(), service.StatusActive, sqlmock.AnyArg(), sqlmock.AnyArg(),

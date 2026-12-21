@@ -442,7 +442,8 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 
 	type UserResponse struct {
 		userProfileResponse
-		RunMode string `json:"run_mode"`
+		RunMode              string   `json:"run_mode"`
+		AdminMenuPermissions []string `json:"admin_menu_permissions"`
 	}
 
 	runMode := config.RunModeStandard
@@ -450,9 +451,15 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 		runMode = h.cfg.RunMode
 	}
 
+	permissions := []string{}
+	if user.IsActive() && user.IsAdmin() {
+		permissions = h.settingSvc.AdminMenuPermissions(c.Request.Context(), subject.UserID)
+	}
+	c.Header("Cache-Control", "no-store")
 	response.Success(c, UserResponse{
-		userProfileResponse: userProfileResponseFromService(user, identities),
-		RunMode:             runMode,
+		userProfileResponse:  userProfileResponseFromService(user, identities),
+		RunMode:              runMode,
+		AdminMenuPermissions: permissions,
 	})
 }
 

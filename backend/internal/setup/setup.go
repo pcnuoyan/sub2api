@@ -460,10 +460,28 @@ func bootstrapAdminUser(ctx context.Context, db *sql.DB, cfg *SetupConfig) (bool
 		return false, "", err
 	}
 
+	// 空库迁移时尚无用户。用同一条语句把两个菜单授予刚创建的管理员，保留预先配置的名单。
 	_, err = db.ExecContext(
 		ctx,
-		`INSERT INTO users (email, password_hash, role, balance, concurrency, status, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		`WITH initial_admin AS (
+		    INSERT INTO users (email, password_hash, role, balance, concurrency, status, created_at, updated_at)
+		    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		    RETURNING id
+		), menu_setting AS (
+		    INSERT INTO settings (key, value, updated_at)
+		    SELECT 'admin_menu_permissions',
+		           json_build_object('request_records', ARRAY[id], 'account_model_test', ARRAY[id])::text,
+		           CURRENT_TIMESTAMP
+		    FROM initial_admin
+		    ON CONFLICT (key) DO NOTHING
+		    RETURNING id, key
+		)
+		INSERT INTO setting_docs (id, setting_key, display_name, remark, updated_at)
+		SELECT id, key, '管理员菜单白名单',
+		       '默认授权初始管理员。request_records（内容记录）和 account_model_test（账号模型测试）分别填写管理员 users.id 正整数数组。空数组禁止访问。仅限个人 JWT，数据库修改提交后下次请求生效。',
+		       CURRENT_TIMESTAMP
+		FROM menu_setting
+		ON CONFLICT (setting_key) DO NOTHING`,
 		admin.Email,
 		admin.PasswordHash,
 		admin.Role,

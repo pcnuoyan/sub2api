@@ -4,6 +4,7 @@
  */
 
 import 'vue-router'
+import type { AdminMenuPermission } from '@/types'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -18,6 +19,9 @@ declare module 'vue-router' {
      * @default false
      */
     requiresAdmin?: boolean
+
+    /** 受控管理菜单的授权码，子路由继承父路由的要求。 */
+    adminMenuPermission?: AdminMenuPermission
 
     /**
      * Page title for this route

@@ -279,6 +279,30 @@ describe('API Client', () => {
       expect(error.retry_after_seconds).toBe(expected)
     })
 
+    it('仅为当前会话的菜单拒绝响应广播对应的权限码', async () => {
+      const listener = vi.fn()
+      window.addEventListener('admin-menu-forbidden', listener)
+      try {
+        localStorage.setItem('auth_token', 'admin-token')
+        for (const [token, reason] of [
+          ['previous-token', 'ADMIN_MENU_FORBIDDEN'],
+          ['admin-token', 'FORBIDDEN'],
+          ['admin-token', 'ADMIN_MENU_FORBIDDEN'],
+        ]) {
+          apiClient.defaults.adapter = vi.fn().mockRejectedValueOnce({
+            response: { status: 403, data: { reason, metadata: { menu_code: 'request_records' } } },
+            config: { url: '/admin/request-turns', headers: { Authorization: `Bearer ${token}` } }
+          })
+          await expect(apiClient.get('/admin/request-turns')).rejects.toMatchObject({ status: 403, reason })
+        }
+        expect(listener).toHaveBeenCalledOnce()
+        expect(listener.mock.calls[0][0].detail).toBe('request_records')
+        expect(localStorage.getItem('auth_token')).toBe('admin-token')
+      } finally {
+        window.removeEventListener('admin-menu-forbidden', listener)
+      }
+    })
+
     it('部署与运营合规未确认时广播事件且保留登录态', async () => {
       localStorage.setItem('auth_token', 'admin-token')
       const listener = vi.fn()

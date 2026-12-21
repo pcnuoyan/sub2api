@@ -299,8 +299,11 @@ export interface AuthResponse {
   user: User & { run_mode?: 'standard' | 'simple' }
 }
 
+export type AdminMenuPermission = 'request_records' | 'account_model_test'
+
 export interface CurrentUserResponse extends User {
   run_mode?: 'standard' | 'simple'
+  admin_menu_permissions?: AdminMenuPermission[]
 }
 
 // ==================== Subscription Types ====================

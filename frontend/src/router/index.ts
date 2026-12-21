@@ -555,6 +555,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
+      adminMenuPermission: 'account_model_test',
       title: 'Account Model Tests',
       titleKey: 'admin.accountModelTest.title',
       descriptionKey: 'admin.accountModelTest.description'
@@ -677,6 +678,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
+      adminMenuPermission: 'request_records',
       title: 'Content Records',
       titleKey: 'requestRecords.title',
       descriptionKey: 'requestRecords.description'
@@ -859,6 +861,13 @@ router.beforeEach(async (to, _from, next) => {
   if (!authInitialized) {
     authStore.checkAuth()
     authInitialized = true
+  }
+
+  // 先核实当前会话的权限，拒绝时不展示受控页面标题或加载其组件。
+  const menu = to.meta.adminMenuPermission
+  if (menu && authStore.isAuthenticated && !(await authStore.checkAdminMenuPermission(menu))) {
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
   }
 
   // Set page title

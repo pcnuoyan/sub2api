@@ -4,10 +4,11 @@
  */
 
 import { defineStore } from 'pinia'
-import { ref, computed, readonly } from 'vue'
+import { ref, computed, readonly, shallowRef } from 'vue'
 import { authAPI, isTotp2FARequired, passkeyAPI, type LoginResponse } from '@/api'
 import type {
   User,
+  AdminMenuPermission,
   LoginRequest,
   RegisterRequest,
   AuthResponse,
@@ -83,6 +84,9 @@ export const useAuthStore = defineStore('auth', () => {
   const tokenExpiresAt = ref<number | null>(null) // 过期时间戳（毫秒）
   const runMode = ref<'standard' | 'simple'>('standard')
   const pendingAuthSession = ref<PendingAuthSessionSummary | null>(null)
+  // 授权只取自本次会话的 /auth/me，不保存到本地用户资料中。
+  const adminMenuAccess = shallowRef<{ userId: number; permissions: AdminMenuPermission[] } | null>(null)
+  let pendingProfile: Promise<User> | null = null
   let refreshIntervalId: ReturnType<typeof setInterval> | null = null
   let tokenRefreshTimeoutId: ReturnType<typeof setTimeout> | null = null
 
@@ -101,6 +105,37 @@ export const useAuthStore = defineStore('auth', () => {
 
   // ==================== Actions ====================
 
+  function hasAdminMenuPermission(code: AdminMenuPermission): boolean {
+    const access = adminMenuAccess.value
+    return isAuthenticated.value && isAdmin.value && access !== null &&
+      access.userId === user.value?.id && access.permissions.includes(code)
+  }
+
+  /** 直达受控页面时等待登录或恢复会话触发的请求，避免重复拉取或使用旧授权。 */
+  async function checkAdminMenuPermission(code: AdminMenuPermission): Promise<boolean> {
+    if (pendingProfile) {
+      try {
+        await pendingProfile
+      } catch {
+        return false
+      }
+    }
+    return hasAdminMenuPermission(code)
+  }
+
+  function resetAdminMenuAccess() {
+    pendingProfile = null
+    adminMenuAccess.value = null
+  }
+
+  /** 后端拒绝访问时只撤回对应菜单，并使较早发出的用户信息请求失效。 */
+  function revokeAdminMenuPermission(code: string) {
+    const access = adminMenuAccess.value
+    if (!access || !access.permissions.some(item => item === code)) return
+    pendingProfile = null
+    adminMenuAccess.value = { ...access, permissions: access.permissions.filter(item => item !== code) }
+  }
+
   /**
    * Initialize auth state from localStorage
    * Call this on app startup to restore session
@@ -115,6 +150,7 @@ export const useAuthStore = defineStore('auth', () => {
 
     if (savedToken && savedUser) {
       try {
+        resetAdminMenuAccess()
         token.value = savedToken
         user.value = JSON.parse(savedUser)
         refreshTokenValue.value = savedRefreshToken
@@ -297,6 +333,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function setAuthFromResponse(response: AuthResponse): void {
+    resetAdminMenuAccess()
     // Store token and user
     token.value = response.access_token
 
@@ -317,6 +354,11 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.setItem(AUTH_TOKEN_KEY, response.access_token)
     localStorage.setItem(AUTH_USER_KEY, JSON.stringify(userData))
     clearPendingAuthSession()
+
+    // 密码、双因素与通行密钥登录响应只含基础资料，管理员需要立即补齐权限。
+    if (isAdmin.value) {
+      refreshUser().catch((error) => console.error('管理员权限加载失败', error))
+    }
 
     // Start auto-refresh interval for user data
     startAutoRefresh()
@@ -359,6 +401,7 @@ export const useAuthStore = defineStore('auth', () => {
     // Note: Don't clear localStorage here as OAuth callback may have set refresh_token
     stopAutoRefresh()
     stopTokenRefresh()
+    resetAdminMenuAccess()
     token.value = null
     user.value = null
 
@@ -432,30 +475,38 @@ export const useAuthStore = defineStore('auth', () => {
    * @returns Promise resolving to the updated user
    * @throws Error if not authenticated or request fails
    */
-  async function refreshUser(): Promise<User> {
+  function refreshUser(): Promise<User> {
     if (!token.value) {
-      throw new Error('Not authenticated')
+      return Promise.reject(new Error('Not authenticated'))
     }
 
-    try {
-      const response = await authAPI.getCurrentUser()
-      if (response.data.run_mode) {
-        runMode.value = response.data.run_mode
-      }
-      const { run_mode: _run_mode, ...userData } = response.data
+    const request: Promise<User> = authAPI.getCurrentUser().then(({ data }) => {
+      const { run_mode, admin_menu_permissions, ...userData } = data
+      // 切换账号、注销或新请求发起后，旧响应不得恢复之前的身份和权限。
+      if (pendingProfile !== request) return userData
+      if (run_mode) runMode.value = run_mode
       user.value = userData
+      adminMenuAccess.value = userData.role === 'admin' && Array.isArray(admin_menu_permissions)
+        ? { userId: userData.id, permissions: admin_menu_permissions }
+        : null
 
       // Update localStorage
       localStorage.setItem(AUTH_USER_KEY, JSON.stringify(userData))
 
       return userData
-    } catch (error) {
+    }).catch((error) => {
+      if (pendingProfile !== request) throw error
+      adminMenuAccess.value = null
       // If refresh fails with 401, clear auth state
       if ((error as { status?: number }).status === 401) {
         clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
       }
       throw error
-    }
+    }).finally(() => {
+      if (pendingProfile === request) pendingProfile = null
+    })
+    pendingProfile = request
+    return request
   }
 
   /**
@@ -463,6 +514,7 @@ export const useAuthStore = defineStore('auth', () => {
    * Internal helper function
    */
   function clearAuth(options?: { preservePendingAuthSession?: boolean }): void {
+    resetAdminMenuAccess()
     // Stop auto-refresh
     stopAutoRefresh()
     // Stop token refresh
@@ -494,6 +546,7 @@ export const useAuthStore = defineStore('auth', () => {
     token,
     runMode: readonly(runMode),
     pendingAuthSession: readonly(pendingAuthSession),
+    adminMenuAccess: readonly(adminMenuAccess),
 
     // Computed
     isAuthenticated,
@@ -510,6 +563,9 @@ export const useAuthStore = defineStore('auth', () => {
     logout,
     checkAuth,
     refreshUser,
+    hasAdminMenuPermission,
+    checkAdminMenuPermission,
+    revokeAdminMenuPermission,
     setPendingAuthSession,
     clearPendingAuthSession
   }

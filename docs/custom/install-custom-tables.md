@@ -2,6 +2,8 @@
 
 适用于已经完成初始化的 `v0.2.25-custom.3` 自有版本。先完成目标应用的正常数据库初始化，再使用本目录的 `install-custom-tables.sql`。这个文件不是完整数据库初始化脚本。
 
+此历史脚本仅收录 `900001～900005`。已有实例通过 `900009` 初始化[管理员菜单白名单](admin-menu-permissions.md)，默认仅授权首位有效管理员。新安装在创建初始管理员时写入名单。
+
 在 Navicat、DBeaver、DataGrip 或其他 PostgreSQL 数据库客户端中，连接目标 Sub2API 数据库，打开 `install-custom-tables.sql`，全选并执行完整内容。
 
 文件为单条 PostgreSQL `DO` 语句，不含 `psql` 专用指令，不需要上传服务器或执行命令行。目标业务表应位于 `public` schema。

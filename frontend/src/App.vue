@@ -21,6 +21,22 @@ const announcementStore = useAnnouncementStore()
 const adminComplianceStore = useAdminComplianceStore()
 const adminSettingsStore = useAdminSettingsStore()
 
+// 已打开的页面也要响应定时刷新和接口 403，先卸载受控内容再跳转。
+const canDisplayRoute = computed(() => {
+  const code = route.meta.adminMenuPermission
+  return !code || authStore.hasAdminMenuPermission(code)
+})
+
+watch(canDisplayRoute, (allowed) => {
+  if (!allowed && authStore.isAuthenticated) {
+    void router.replace(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+  }
+}, { immediate: true })
+
+function onAdminMenuForbidden(event: Event) {
+  authStore.revokeAdminMenuPermission((event as CustomEvent<string>).detail)
+}
+
 function updateDocumentTitle() {
   const customMenuItems = [
     ...(appStore.cachedPublicSettings?.custom_menu_items ?? []),
@@ -137,10 +153,12 @@ router.afterEach(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('admin-compliance-required', onAdminComplianceRequired)
+  window.removeEventListener('admin-menu-forbidden', onAdminMenuForbidden)
 })
 
 onMounted(async () => {
   window.addEventListener('admin-compliance-required', onAdminComplianceRequired)
+  window.addEventListener('admin-menu-forbidden', onAdminMenuForbidden)
 
   // Check if setup is needed
   try {
@@ -163,7 +181,7 @@ onMounted(async () => {
 
 <template>
   <NavigationProgress />
-  <RouterView />
+  <RouterView v-if="canDisplayRoute" />
   <Toast />
   <AnnouncementPopup />
   <AdminComplianceDialog />

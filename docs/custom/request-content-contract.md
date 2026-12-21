@@ -1,8 +1,8 @@
 # 内容记录接口契约
 
-对应交付版本：`v0.2.28-custom.7`，接口实现与已验证的 `custom.6` 一致。本文件按当前代码描述接口；构建、数据库验证和线上切换结果应以分版本交付记录为准。运行范围和已记录验证见 `request-content.md`，实现边界及待验收项见 `request-content-turn-plan.md`。
+本文件按当前代码描述接口。构建、数据库验证和线上切换结果应以分版本交付记录为准。运行范围和已记录验证见 `request-content.md`，实现边界及待验收项见 `request-content-turn-plan.md`。
 
-所有接口位于 `/api/v1/admin`，要求完整管理员身份，受限管理密钥禁止访问。成功响应使用现有 `{code,message,data}` 包装，以下结构均指 `data`。ID 使用 JSON 字符串，时间为 RFC3339；可空字段返回 `null`。响应设置 `Cache-Control: no-store` 和 `Pragma: no-cache`。
+以下 17 个接口均位于 `/api/v1/admin`，要求个人 JWT 登录的管理员已获[内容记录访问权限](admin-menu-permissions.md)（`request_records`）。所有管理 API Key 均禁止访问。成功响应使用现有 `{code,message,data}` 包装，以下结构均指 `data`。ID 使用 JSON 字符串，时间为 RFC3339；可空字段返回 `null`。响应设置 `Cache-Control: no-store` 和 `Pragma: no-cache`。
 
 ## 用户提问接口
 
@@ -145,7 +145,7 @@ interface RequestRecordList {
 | HTTP | reason | 客户端处理 |
 | --- | --- | --- |
 | 400 | 通常无专门reason | 参数、游标或筛选组合无效。 |
-| 403 | 通常无专门reason | 不是完整管理员。 |
+| 403 | `ADMIN_MENU_FORBIDDEN` | 菜单校验未通过，检查个人 JWT 登录身份及 `request_records` 授权。 |
 | 404 | 通常无专门reason | 记录不存在、已到期、已删除或来源不可读，清除已显示正文。 |
 | 409 | `TURN_MANAGED` | `metadata.turn_id` 为字符串；提示查看所属提问，不自动扩大操作范围。 |
 | 409 | `VERSION_CONFLICT` | 期限版本已变化；重新读取并由管理员重新确认操作。 |
