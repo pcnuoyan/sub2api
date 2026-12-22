@@ -332,9 +332,9 @@ func TestAccountModelTestDoesNotChangeAccountState(t *testing.T) {
 	}
 }
 
-// TestAccountModelTestLegacyDefaultsRemainUnchanged 确认旧入口仍使用原探针提示词与成功标准。
+// TestAccountModelTestLegacyDefaultsRemainUnchanged 确认普通连通性探针仍使用默认提示词且不附加推理参数。
 func TestAccountModelTestLegacyDefaultsRemainUnchanged(t *testing.T) {
-	svc, upstream, _ := modelTestFixture(modelTestAccount(PlatformOpenAI), "data: {\"type\":\"response.completed\"}\n\n")
+	svc, upstream, _ := modelTestFixture(modelTestAccount(PlatformOpenAI), successfulResponsesProbeSSE)
 	result, err := svc.RunTestBackground(context.Background(), 900, "gpt-5.4")
 	require.NoError(t, err)
 	require.Equal(t, "success", result.Status)

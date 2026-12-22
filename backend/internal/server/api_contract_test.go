@@ -208,6 +208,7 @@ func TestAPIContracts(t *testing.T) {
 							"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
 						}
 					},
+					"admin_menu_permissions": [],
 					"run_mode": "standard"
 				}
 			}`,
@@ -368,6 +369,7 @@ func TestAPIContracts(t *testing.T) {
 						"image_price_1k": null,
 						"image_price_2k": null,
 						"image_price_4k": null,
+						"image_price_8k": null,
 						"video_price_480p": null,
 						"video_price_720p": null,
 						"video_price_1080p": null,

@@ -135,6 +135,86 @@ func waitModelTestIdle(t *testing.T, svc *AccountModelTestService) {
 	require.Eventually(t, func() bool { svc.mu.Lock(); defer svc.mu.Unlock(); return len(svc.active) == 0 }, 3*time.Second, 5*time.Millisecond)
 }
 
+type modelTestHandoffRepo struct {
+	*modelTestMemoryRepo
+	failures []error
+	attempts atomic.Int32
+}
+
+func (r *modelTestHandoffRepo) RecoverInterrupted(context.Context) error {
+	attempt := int(r.attempts.Add(1))
+	if attempt <= len(r.failures) {
+		return r.failures[attempt-1]
+	}
+	return nil
+}
+
+func TestAccountModelTestReplacementWorkerHandoff(t *testing.T) {
+	t.Setenv("SUB2API_WORKER", "1")
+	t.Setenv(SkipStartupSlotCleanupEnv, "1")
+	repo := &modelTestHandoffRepo{modelTestMemoryRepo: newModelTestMemoryRepo(), failures: []error{ErrModelTestOwnerBusy, ErrModelTestOwnerBusy}}
+	svc := NewAccountModelTestService(repo, modelTestAccountReader{}, nil)
+	t.Cleanup(svc.Stop)
+	require.ErrorIs(t, svc.Start(), ErrModelTestOwnerBusy)
+	_, err := svc.Create(context.Background(), 1, modelTestInput(1))
+	require.ErrorIs(t, err, ErrModelTestUnavailable)
+
+	// 锁移交后，多个请求同时抵达也只能成功初始化一次，不补发先前被拒的任务。
+	const requests = 10
+	start := make(chan struct{})
+	results := make(chan error, requests)
+	for range requests {
+		go func() {
+			<-start
+			_, err := svc.ListJobs(context.Background(), 1)
+			results <- err
+		}()
+	}
+	close(start)
+	for range requests {
+		require.NoError(t, <-results)
+	}
+	require.Equal(t, int32(3), repo.attempts.Load())
+	require.Empty(t, repo.pending)
+
+	repo.mu.Lock()
+	repo.ownerLost = true
+	repo.mu.Unlock()
+	_, err = svc.Create(context.Background(), 1, modelTestInput(1))
+	require.ErrorIs(t, err, ErrModelTestUnavailable)
+	_, err = svc.Create(context.Background(), 1, modelTestInput(1))
+	require.ErrorIs(t, err, ErrModelTestUnavailable)
+	require.Equal(t, int32(3), repo.attempts.Load())
+}
+
+func TestAccountModelTestHandoffRejectsUnsafeRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, worker, overlap string
+		failure               error
+		stop                  bool
+	}{
+		{"普通进程", "", "1", ErrModelTestOwnerBusy, false},
+		{"首个工作进程", "1", "", ErrModelTestOwnerBusy, false},
+		{"恢复失败", "1", "1", errors.New("数据库不可用"), false},
+		{"交接期间停止", "1", "1", ErrModelTestOwnerBusy, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SUB2API_WORKER", tc.worker)
+			t.Setenv(SkipStartupSlotCleanupEnv, tc.overlap)
+			repo := &modelTestHandoffRepo{modelTestMemoryRepo: newModelTestMemoryRepo(), failures: []error{tc.failure}}
+			svc := NewAccountModelTestService(repo, nil, nil)
+			t.Cleanup(svc.Stop)
+			require.ErrorIs(t, svc.Start(), tc.failure)
+			if tc.stop {
+				svc.Stop()
+			}
+			_, err := svc.ListJobs(context.Background(), 1)
+			require.ErrorIs(t, err, ErrModelTestUnavailable)
+			require.Equal(t, int32(1), repo.attempts.Load())
+		})
+	}
+}
+
 func TestAccountModelTestCreateIsolationAndArguments(t *testing.T) {
 	repo := newModelTestMemoryRepo()
 	started := make(chan AccountModelTestInput, 1)

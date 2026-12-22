@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ const (
 var (
 	ErrModelTestNotFound    = errors.New("测试任务不存在")
 	ErrModelTestBusy        = errors.New("该账号已有测试任务，或测试队列已满")
+	ErrModelTestOwnerBusy   = errors.New("已有其他实例运行账号模型测试执行器")
 	ErrModelTestUnavailable = errors.New("测试任务存储不可用，请稍后重试")
 )
 
@@ -108,7 +110,7 @@ type AccountModelTestService struct {
 	sem             chan struct{}
 	timeout         time.Duration
 	shutdownTimeout time.Duration
-	initOnce        sync.Once
+	started         bool
 	initErr         error
 	stopped         bool
 	ownerLost       bool
@@ -121,17 +123,30 @@ func NewAccountModelTestService(repo AccountModelTestRepository, accounts accoun
 	return &AccountModelTestService{repo: repo, accounts: accounts, executor: executor, active: make(map[string]*accountModelTestRuntime), recent: make(map[string]*accountModelTestRuntime), cleared: make(map[int64]time.Time), sem: make(chan struct{}, 5), timeout: 20 * time.Minute, shutdownTimeout: 5 * time.Second, stopCh: make(chan struct{})}
 }
 
-// Start 只恢复状态，不重新执行重启前的付费请求。
+// Start 串行恢复状态，不重新执行重启前的付费请求。热切换期间旧进程仍可持锁，
+// 替换进程可在后续请求中再次尝试获取首次所有权，其他启动错误仍保持不可用。
 func (s *AccountModelTestService) Start() error {
-	s.initOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		s.initErr = s.repo.RecoverInterrupted(ctx)
-		if s.initErr == nil {
-			go s.monitorOwner()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 首次成功后即使失锁也不重新接管；保留中断结果读取，写操作仍检查停止状态。
+	if s.started || s.initErr != nil {
+		return s.initErr
+	}
+	if s.stopped {
+		return ErrModelTestUnavailable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := s.repo.RecoverInterrupted(ctx); err != nil {
+		// supervisor 只在交叠启动时为新工作进程设置跳过槽位清理标记。
+		if !errors.Is(err, ErrModelTestOwnerBusy) || os.Getenv("SUB2API_WORKER") != "1" || os.Getenv(SkipStartupSlotCleanupEnv) != "1" {
+			s.initErr = err
 		}
-	})
-	return s.initErr
+		return err
+	}
+	s.started = true
+	go s.monitorOwner()
+	return nil
 }
 
 func validateAccountModelTestInput(in *AccountModelTestInput) error {

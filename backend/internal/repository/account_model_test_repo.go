@@ -179,7 +179,7 @@ func (r *accountModelTestRepository) Clear(ctx context.Context, adminID int64, a
 	return tx.Commit()
 }
 
-// RecoverInterrupted 仅在单实例服务启动时调用；请求只标记中断，不自动消耗额度重试。
+// RecoverInterrupted 只在取得会话锁后标记中断，不自动消耗额度重试。
 func (r *accountModelTestRepository) RecoverInterrupted(ctx context.Context) error {
 	// 独占数据库会话锁确保只有一个执行器可恢复并执行任务，第二个实例仅禁用此模块。
 	owner, err := r.db.Conn(ctx)
@@ -193,7 +193,7 @@ func (r *accountModelTestRepository) RecoverInterrupted(ctx context.Context) err
 	}
 	if !acquired {
 		_ = owner.Close()
-		return errors.New("已有其他实例运行账号模型测试执行器")
+		return service.ErrModelTestOwnerBusy
 	}
 	r.owner = owner
 	success := false
