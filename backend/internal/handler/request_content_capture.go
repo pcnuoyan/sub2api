@@ -155,6 +155,9 @@ func beginContentCapture(svc *service.RequestContentService, c *gin.Context, key
 		input.InputIssue = ""
 	}
 	record.Metadata = map[string]any{"input_state": input.InputState}
+	if identity.QuestionReply && input.InputState == "tool_continuation" {
+		record.Metadata["question_reply"] = true
+	}
 	if input.InputIssue != "" {
 		record.Metadata["input_issue"] = input.InputIssue
 	}

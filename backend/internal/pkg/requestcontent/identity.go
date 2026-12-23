@@ -26,6 +26,7 @@ type Identity struct {
 	ThreadID, TurnID, Source, SessionID, SessionSource string
 	PreviousResponseID, MessageID, RequestKind         string
 	ParentThreadID, ParentTurnID                       string
+	QuestionReply                                      bool
 	Conflict                                           bool
 	References                                         []Reference
 	ReferenceIssue                                     string
@@ -167,7 +168,7 @@ func ExtractIdentity(protocol string, body []byte, headers http.Header, firstFra
 	observed := 0
 	for i := len(items) - 1; i >= 0; i-- {
 		item := items[i]
-		kind := inputItemKind(item, protocol)
+		kind, questionCalls := classifyInputItem(item, protocol)
 		if kind == "instruction" {
 			continue
 		}
@@ -194,6 +195,16 @@ func ExtractIdentity(protocol string, body []byte, headers http.Header, firstFra
 			}
 		}
 		if protocol == "responses" {
+			if len(questionCalls) > 0 {
+				r.QuestionReply = true
+				// 用户消息外壳可由客户端自行构造，必须有完整的原始轮次和线程才能验证回执。
+				if r.ThreadID == "" || r.TurnID == "" {
+					r.Conflict = true
+				}
+				for _, callID := range questionCalls {
+					refs.add("tool_call", "consumed", callID)
+				}
+			}
 			if typ := item.Get("type").String(); strings.HasSuffix(typ, "_call_output") || typ == "tool_search_output" {
 				refs.add("tool_call", "consumed", identityString(item.Get("call_id")))
 			}

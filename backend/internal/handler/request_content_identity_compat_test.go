@@ -36,6 +36,34 @@ func captureIdentityCompatRecord(t *testing.T, body string, headers http.Header)
 	return repo
 }
 
+// TestRequestContentQuestionReply 验证异步确认经过采集队列后只保留来源，不保存问答正文。
+func TestRequestContentQuestionReply(t *testing.T) {
+	reply := `<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"call_confirm\",0]","question":"提交吗？","answer":"确认"}]</send_user_message_question_reply>`
+	headers := make(http.Header)
+	headers.Set("thread-id", "thread-current")
+	headers.Set("x-codex-turn-metadata", `{"turn_id":"turn-current"}`)
+	body := fmt.Sprintf(`{"input":[{"role":"user","id":"confirmation","content":[{"type":"input_text","text":%q}]}]}`, reply)
+	repo := captureIdentityCompatRecord(t, body, headers)
+	require.Empty(t, repo.inputs[0])
+	for _, rec := range []service.RequestRecord{repo.begins[0], repo.finishes[0]} {
+		require.Equal(t, "continuation", rec.CallRole)
+		require.Equal(t, "tool_continuation", rec.Metadata["input_state"])
+		require.Equal(t, true, rec.Metadata["question_reply"])
+		require.Nil(t, rec.ClientMessageID)
+		require.Equal(t, "pending", rec.AssociationState)
+		require.NotEmpty(t, rec.Links)
+		link := rec.Links[0]
+		require.Equal(t, "tool_call", link.RefKind)
+		require.Equal(t, "consumed", link.RefRole)
+		require.Equal(t, "call_confirm", link.RefValue)
+		require.Equal(t, "thread", *link.ScopeKind)
+		require.Equal(t, "thread-current", *link.ScopeValue)
+	}
+	headers.Del("x-codex-turn-metadata")
+	unscoped := captureIdentityCompatRecord(t, body, headers)
+	require.Equal(t, "conflict", unscoped.begins[0].AssociationState)
+}
+
 // TestRequestContentToolReferenceBudget 验证工具来源不完整时从采集开始就隔离，单纯输出超限不改变已有归属。
 func TestRequestContentToolReferenceBudget(t *testing.T) {
 	results := make([]string, 513)

@@ -491,6 +491,12 @@ func resolveTurnProducer(ctx context.Context, tx *sql.Tx, rec *service.RequestRe
 		return nil, "source_conflict", nil
 	}
 	p := producers[0]
+	// 异步问答回执来自用户消息。即使当前轮次尚未建组，也不能凭同线程的工具 ID 跨轮归组。
+	if rec.Metadata["question_reply"] == true && l.RefKind == "tool_call" &&
+		(rec.OriginalThreadID == nil || p.OriginalThreadID == nil || *rec.OriginalThreadID != *p.OriginalThreadID ||
+			rec.OriginalTurnID == nil || p.OriginalTurnID == nil || *rec.OriginalTurnID != *p.OriginalTurnID) {
+		return nil, "source_conflict", nil
+	}
 	// 旧辅助来源已被清理并隔离时，其他引用重试或迟到的完成事件不能再沿该边删除下游正文。
 	// 只保留同一提问中已登记的冲突关系，其他独立来源仍按实际删除状态处理。
 	if p.DeletedAt != nil && p.CallRole == "auxiliary" && rec.AssociationState == "conflict" && l.sourceInvalidated &&

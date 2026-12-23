@@ -137,6 +137,8 @@ interface RequestRecordList {
 
 `metadata.input_state`：`captured,tool_continuation,assistant_continuation,empty,unsupported,parse_error`。`metadata.output_state`：`captured,tool_only,no_visible_output,incomplete,parse_error`。旧记录缺少原因时不从空正文猜测或补造。
 
+可选布尔值 `metadata.question_reply=true` 表示当前工具续轮含有结构化的 Codex 异步确认回执，仅在 `metadata.input_state=tool_continuation` 时保留。新采集的回执不保存问答正文。历史记录修复只更正归属、引用和状态，保留原始内容块。提问详情仍只从 `input_record_id` 读取原提问。
+
 `metadata.input_issue` 为可选诊断枚举：`invalid_json,invalid_input_shape,invalid_input_item,unknown_item_type,invalid_message_content,unsupported_content_part,input_reference_unavailable`。只保存固定原因，不保存原始项目类型、字段名、正文或鉴权信息。
 
 ## 采集与归组可靠性

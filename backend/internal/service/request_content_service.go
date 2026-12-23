@@ -173,6 +173,9 @@ func normalizeContentMetadata(metadata map[string]any) map[string]any {
 		switch state {
 		case "captured", "tool_continuation", "assistant_continuation", "empty", "unsupported", "parse_error":
 			out["input_state"] = state
+			if state == "tool_continuation" && metadata["question_reply"] == true {
+				out["question_reply"] = true
+			}
 		}
 	}
 	if state, ok := metadata["output_state"].(string); ok {

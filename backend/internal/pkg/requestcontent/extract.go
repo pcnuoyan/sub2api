@@ -187,7 +187,7 @@ func Input(protocol string, body []byte, limit int) Request {
 	selected := make([]int, 0)
 	unsupportedReason := ""
 	for i := len(items) - 1; i >= 0; i-- {
-		kind := inputItemKind(items[i], protocol)
+		kind, _ := classifyInputItem(items[i], protocol)
 		if kind == "instruction" {
 			continue
 		}
