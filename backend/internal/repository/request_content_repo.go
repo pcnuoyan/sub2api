@@ -513,7 +513,7 @@ func (r *requestContentRepository) UpdateRetention(ctx context.Context, id, admi
 	if err != nil {
 		return nil, err
 	}
-	rec, err = scanRecord(tx.QueryRowContext(ctx, `UPDATE request_records AS r SET expires_at=$2,retention_source=$3,retention_version=retention_version+1,retention_updated_by=$4,data_version=CASE WHEN association_state='historical' THEN data_version ELSE data_version+1 END,aggregate_retry_after=NULL,updated_at=NOW() WHERE id=$1 RETURNING `+recordJSON("r"), id, expiry, source, adminID))
+	rec, err = scanRecord(tx.QueryRowContext(ctx, `UPDATE request_records AS r SET expires_at=$2,retention_source=$3,retention_version=retention_version+1,retention_updated_by=$4,data_version=CASE WHEN association_state='historical' THEN data_version ELSE data_version+1 END,aggregate_retry_after=NULL,aggregate_waiting_since=NULL,updated_at=NOW() WHERE id=$1 RETURNING `+recordJSON("r"), id, expiry, source, adminID))
 	if err != nil {
 		return nil, err
 	}

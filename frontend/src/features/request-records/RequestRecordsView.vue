@@ -3,6 +3,7 @@ import { computed, shallowRef } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import RequestBacklogNotice from './components/RequestBacklogNotice.vue'
 import RequestContentListView from './RequestContentListView.vue'
 
 const route = useRoute(), { t } = useI18n()
@@ -18,6 +19,7 @@ const tab = shallowRef<'turns' | 'unlinked'>('turns')
         <button type="button" data-tab="turns" :aria-pressed="tab === 'turns'" @click="tab = 'turns'">{{ t('requestRecords.turns') }}</button>
         <button type="button" data-tab="unlinked" :aria-pressed="tab === 'unlinked'" @click="tab = 'unlinked'">{{ t('requestRecords.unlinked') }}</button>
       </div>
+      <RequestBacklogNotice v-if="active" />
       <RequestContentListView v-show="tab === 'turns'" :active="active && tab === 'turns'" turns />
       <RequestContentListView v-show="tab === 'unlinked'" :active="active && tab === 'unlinked'" :turns="false" />
     </section>

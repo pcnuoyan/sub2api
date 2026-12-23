@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive, nextTick } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import RequestRecordsView from '../RequestRecordsView.vue'
-import { listFixture, turnFixture, turnListFixture } from './fixtures'
+import { listFixture, statsFixture, turnFixture, turnListFixture } from './fixtures'
 
-const mocks = vi.hoisted(() => ({ turns: vi.fn(), records: vi.fn(), filters: vi.fn() }))
-vi.mock('@/api/admin/requestRecords', () => ({ requestRecordsAPI: { list: mocks.records, filters: mocks.filters } }))
+const mocks = vi.hoisted(() => ({ turns: vi.fn(), records: vi.fn(), filters: vi.fn(), stats: vi.fn() }))
+vi.mock('@/api/admin/requestRecords', () => ({ requestRecordsAPI: { list: mocks.records, filters: mocks.filters, stats: mocks.stats } }))
 vi.mock('@/api/admin/requestTurns', () => ({ requestTurnsAPI: { list: mocks.turns, filters: mocks.filters } }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<div><slot /></div>' } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'zh' }, t: (key: string) => key }) }))
@@ -24,10 +24,28 @@ beforeEach(() => {
   mocks.turns.mockImplementation(query => Promise.resolve(turnListFixture({ page: query.page })))
   mocks.records.mockImplementation(query => Promise.resolve(listFixture({ page: query.page, total: 200, total_pages: 10 })))
   mocks.filters.mockResolvedValue({ users: [{ id: '7', name: '用户7' }], models: [] })
+  mocks.stats.mockResolvedValue(statsFixture())
 })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() })
 
 describe('提问与未关联调用入口', () => {
+  it('两个标签共用归组统计，统计失败不阻塞列表，进入详情后停止刷新', async () => {
+    vi.useFakeTimers()
+    mocks.stats.mockRejectedValueOnce(new Error('stats unavailable'))
+    const wrapper = mountView(); await flushPromises()
+    expect(wrapper.text()).toContain('requestRecords.backlog.unavailable')
+    expect(wrapper.find('[data-turn-id]').exists()).toBe(true)
+    await wrapper.get('[data-tab="unlinked"]').trigger('click'); await flushPromises()
+    expect(wrapper.find('[data-record-id]').exists()).toBe(true)
+    expect(mocks.stats).toHaveBeenCalledOnce()
+    route.name = 'AdminRequestRecordDetail'; await nextTick()
+    expect(wrapper.text()).not.toContain('requestRecords.backlog.unavailable')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(mocks.stats).toHaveBeenCalledOnce()
+    route.name = 'AdminRequestRecords'; await nextTick(); await flushPromises()
+    expect(mocks.stats).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain('requestRecords.backlog.unavailable')
+  })
   it('默认仅请求提问，筛选条只有刷新，列使用用户和 API Key', async () => {
     const wrapper = mountView(); await flushPromises()
     const list = wrapper.get('[data-list="turns"]')

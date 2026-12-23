@@ -35,6 +35,20 @@ export interface RequestRecordQuery {
   association?: 'linked' | 'unlinked' | 'pending' | 'conflict' | 'historical'; history?: 'all' | 'new' | 'historical'
 }
 export interface RequestContentConfig { version: number; enabled: boolean; retention_days: number | null; max_text_bytes?: number }
+export interface RequestRecordStats {
+  pending_records: number
+  pending_roots: number
+  pending_summaries: number
+  oldest_pending_seconds: number
+  backlog_sampled_at: number
+  backlog_stale: 0 | 1
+  backlog_alert?: 0 | 1
+  backlog_growing?: 0 | 1
+  backlog_stalled?: 0 | 1
+  aggregation_failed: number
+  dropped: number
+  write_failed: number
+}
 export interface RequestRecordFilters { users: { id: string; name: string }[]; models: string[] }
 export interface RetentionUpdate { version: number; mode: 'days' | 'date' | 'permanent' | 'default'; days?: number; expires_at?: string }
 export type RetentionTarget = Pick<RequestRecord, 'id' | 'user_name' | 'requested_model' | 'retention_source' | 'expires_at' | 'retention_version'>
@@ -48,6 +62,9 @@ export const requestRecordsAPI = {
   },
   async contents(id: string, direction: ContentDirection, cursor: string, signal?: AbortSignal): Promise<ContentPage> {
     return (await apiClient.get<ContentPage>(`${base}/${encodeURIComponent(id)}/contents`, { params: { direction, cursor }, signal })).data
+  },
+  async stats(signal?: AbortSignal): Promise<RequestRecordStats> {
+    return (await apiClient.get<RequestRecordStats>(`${base}/stats`, { signal })).data
   },
   async filters(signal?: AbortSignal): Promise<RequestRecordFilters> { return (await apiClient.get<RequestRecordFilters>(`${base}/filters`, { signal })).data },
   async config(signal?: AbortSignal): Promise<RequestContentConfig> { return (await apiClient.get<RequestContentConfig>(`${base}/config`, { signal })).data },

@@ -61,7 +61,9 @@ CREATE TABLE accounts(id BIGINT PRIMARY KEY,name TEXT NOT NULL);`)
 	require.NoError(t, err)
 	applied := 0
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), "900006_") && !strings.HasPrefix(entry.Name(), "900007_") && !strings.HasPrefix(entry.Name(), "900008_") {
+		switch strings.SplitN(entry.Name(), "_", 2)[0] {
+		case "900006", "900007", "900008", "900010", "900011", "900012", "900013":
+		default:
 			continue
 		}
 		body, readErr := migrations.FS.ReadFile(entry.Name())
@@ -70,7 +72,7 @@ CREATE TABLE accounts(id BIGINT PRIMARY KEY,name TEXT NOT NULL);`)
 		require.NoError(t, migrationErr, "迁移文件：%s", entry.Name())
 		applied++
 	}
-	require.Equal(t, 3, applied, "必须验证从900006到900008的真实升级")
+	require.Equal(t, 7, applied, "必须验证内容记录迁移 900006～900008、900010～900013")
 	return &requestContentRepository{db: db}, db
 }
 
@@ -124,6 +126,19 @@ func finishTurnFixture(t *testing.T, repo *requestContentRepository, id int64, r
 
 // turnStringPointer 返回仅用于合成测试字段的指针。
 func turnStringPointer(value string) *string { return &value }
+
+// aggregateTurnRecord 仅处理测试指定的调用，再走与生产批次相同的待汇总流程。
+func (r *requestContentRepository) aggregateTurnRecord(ctx context.Context, id int64) error {
+	if err := r.associateTurnRecord(ctx, id); err != nil {
+		return err
+	}
+	failures := &service.RequestTurnAggregationError{}
+	r.flushTurnSummaries(ctx, failures)
+	if failures.Failed > 0 {
+		return failures
+	}
+	return nil
+}
 
 // aggregateTurnFixture 执行有界后台批次，使前序晚到产生的依赖更新有机会继续处理。
 func aggregateTurnFixture(t *testing.T, repo *requestContentRepository) {

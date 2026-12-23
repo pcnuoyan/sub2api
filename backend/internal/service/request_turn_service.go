@@ -122,15 +122,73 @@ func normalizeTurnCapture(r *RequestRecord) {
 	r.Links = out
 }
 
-// runTurnAggregator 使用独立有界任务，数据库归组不会阻塞内容写入队列。
+const (
+	turnBatchLimit    = 50
+	turnNormalPeriod  = time.Second
+	turnIdlePeriod    = 5 * time.Second
+	turnBatchMinPause = 100 * time.Millisecond
+)
+
+// turnBatchRepository 分别报告归组和提问汇总，便于识别重启后仅剩汇总待办的批次。
+type turnBatchRepository interface {
+	AggregateTurnBatch(ctx context.Context, limit int) (calls int, summaries int, err error)
+}
+
+// turnAggregationPace 只在单个归组协程内使用，限制连续满批带来的数据库负载。
+type turnAggregationPace struct {
+	burst int
+}
+
+// turnBatchDelay 扣除本批耗时后仍保留最短休息时间，避免慢查询结束时立即补跑。
+func turnBatchDelay(period, elapsed time.Duration) time.Duration {
+	if pause := period - elapsed; pause > turnBatchMinPause {
+		return pause
+	}
+	return turnBatchMinPause
+}
+
+// nextDelay 按相邻批次的开始时间计算间隔，返回是否允许新写入打断空闲等待。
+func (p *turnAggregationPace) nextDelay(calls, summaries int, elapsed time.Duration, failed bool) (time.Duration, bool) {
+	if failed {
+		p.burst = 0
+		return 2 * time.Second, false
+	}
+	if calls == 0 && summaries == 0 {
+		p.burst = 0
+		return turnBatchDelay(turnIdlePeriod, elapsed), true
+	}
+	// 单批不超过半秒才有余量加速。每组最多连续跑三批，批间至少留 100 毫秒。
+	if (calls == turnBatchLimit || summaries == turnBatchLimit) && elapsed <= 500*time.Millisecond {
+		p.burst++
+		if p.burst < 3 {
+			return turnBatchDelay(250*time.Millisecond, elapsed), false
+		}
+	}
+	p.burst = 0
+	return turnBatchDelay(turnNormalPeriod, elapsed), false
+}
+
+// wakeTurnAggregator 仅合并写入通知，不能让采集队列等待数据库归组。
+func (s *RequestContentService) wakeTurnAggregator() {
+	select {
+	case s.aggregateWake <- struct{}{}:
+	default:
+	}
+}
+
+// runTurnAggregator 串行执行有界批次，空闲降频，写入唤醒仅恢复正常频率。
 func (s *RequestContentService) runTurnAggregator() {
 	defer close(s.aggregateDone)
 	repo, ok := s.repo.(RequestTurnRepository)
 	if !ok || s.disabled {
 		return
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	batchRepo, _ := repo.(turnBatchRepository)
+	timer := time.NewTimer(turnNormalPeriod)
+	defer timer.Stop()
+	var pace turnAggregationPace
+	var idleWake <-chan struct{}
+	var earliestWake time.Time
 	var lastReport time.Time
 	var failures RequestTurnAggregationError
 	failedBatches, completed := 0, 0
@@ -151,12 +209,33 @@ func (s *RequestContentService) runTurnAggregator() {
 			return
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-idleWake:
+			// 只允许缩短空闲期，连续通知不能绕过满批限速或错误退避。
+			idleWake = nil
+			timer.Reset(time.Until(earliestWake))
+		case <-timer.C:
+			idleWake = nil
+			// 本批查询涵盖此前已提交的写入。批内收到的通知留给下一批。
+			select {
+			case <-s.aggregateWake:
+			default:
+			}
+			started := time.Now()
 			ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
-			done, err := repo.AggregateTurns(ctx, 50)
+			var done, summaries int
+			var err error
+			if batchRepo != nil {
+				done, summaries, err = batchRepo.AggregateTurnBatch(ctx, turnBatchLimit)
+			} else {
+				done, err = repo.AggregateTurns(ctx, turnBatchLimit)
+			}
 			cancel()
+			if summaries > 0 {
+				// 同一批中的其他任务可能失败，已提交的汇总仍算作进展。
+				s.summariesCompleted.Add(uint64(summaries))
+			}
 			if err != nil && s.ctx.Err() == nil {
-				s.failed.Add(1)
+				s.aggregationFailed.Add(1)
 				failedBatches++
 				completed += done
 				var batchFailure *RequestTurnAggregationError
@@ -181,6 +260,13 @@ func (s *RequestContentService) runTurnAggregator() {
 			if failedBatches > 0 && (lastReport.IsZero() || time.Since(lastReport) >= 30*time.Second) {
 				report()
 			}
+			elapsed := time.Since(started)
+			delay, idle := pace.nextDelay(done, summaries, elapsed, err != nil)
+			if idle {
+				idleWake = s.aggregateWake
+				earliestWake = time.Now().Add(turnBatchDelay(turnNormalPeriod, elapsed))
+			}
+			timer.Reset(delay)
 		}
 	}
 }

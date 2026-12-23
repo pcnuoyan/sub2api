@@ -149,7 +149,9 @@ func (r *requestContentRepository) TurnOutputCandidates(ctx context.Context, id 
 			return nil, service.ErrRequestTurnContentChanged
 		}
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT r.id,r.completion_evidence,r.request_state,r.completed_at,CASE WHEN EXISTS(SELECT 1 FROM request_record_contents f WHERE f.record_id=r.id AND f.direction='output' AND f.output_phase='final_answer') THEN 'final_answer' ELSE 'unclassified' END FROM request_records r WHERE r.turn_id=$1 AND r.id>$2 AND r.call_role<>'auxiliary' AND `+recordVisible("r")+` AND EXISTS(SELECT 1 FROM request_record_contents c WHERE c.record_id=r.id AND c.direction='output') ORDER BY r.id LIMIT 21`, id, c.LastID)
+	rows, err := r.db.QueryContext(ctx, `SELECT r.id,r.completion_evidence,r.request_state,r.completed_at,CASE WHEN EXISTS(SELECT 1 FROM request_record_contents f WHERE f.record_id=r.id AND f.direction='output' AND f.output_phase='final_answer') THEN 'final_answer' ELSE 'unclassified' END FROM request_records r
+		WHERE r.turn_id=$1 AND r.id>$2 AND r.call_role<>'auxiliary' AND r.association_state='linked' AND `+recordVisible("r")+`
+		AND EXISTS(SELECT 1 FROM request_record_contents c WHERE c.record_id=r.id AND c.direction='output') ORDER BY r.id LIMIT 21`, id, c.LastID)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +212,7 @@ func (r *requestContentRepository) TurnContents(ctx context.Context, id int64, d
 	if err != nil {
 		return nil, err
 	}
-	if rec.TurnID == nil || *rec.TurnID != id || direction == "output" && rec.CallRole == "auxiliary" {
+	if rec.TurnID == nil || *rec.TurnID != id || direction == "output" && (rec.CallRole == "auxiliary" || rec.AssociationState != "linked") {
 		return nil, service.ErrRequestContentNotFound
 	}
 	phase := "input"

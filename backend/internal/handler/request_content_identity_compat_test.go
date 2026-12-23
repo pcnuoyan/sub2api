@@ -10,6 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestcontent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 )
 
 // captureIdentityCompatRecord 经过真实采集服务队列取得起止记录，验证白名单归一化后的实际存储参数。
@@ -33,6 +34,72 @@ func captureIdentityCompatRecord(t *testing.T, body string, headers http.Header)
 		t.Fatalf("采集记录数量异常：begin=%d finish=%d input=%d", len(repo.begins), len(repo.finishes), len(repo.inputs))
 	}
 	return repo
+}
+
+// TestRequestContentToolReferenceBudget 验证工具来源不完整时从采集开始就隔离，单纯输出超限不改变已有归属。
+func TestRequestContentToolReferenceBudget(t *testing.T) {
+	results := make([]string, 513)
+	for i := range results {
+		results[i] = fmt.Sprintf(`{"type":"function_call_output","call_id":"tool-%d","output":"private"}`, i)
+	}
+	for _, tc := range []struct {
+		name, thread, kind string
+		count              int
+		reason             string
+	}{
+		{"within_budget", "shared", "turn", 511, ""},
+		{"output_only_exceeds_budget", "shared", "turn", 512, ""},
+		// 200 条工具引用含作用域占用 65,290 字节，追加响应 ID 后才超出 64 KiB。
+		{"output_only_exceeds_bytes", strings.Repeat("x", 255), "turn", 200, ""},
+		{"input_exceeds_count", "shared", "turn", 513, "link_limit"},
+		{"input_exceeds_bytes", strings.Repeat("x", 240), "turn", 220, "link_limit"},
+		{"auxiliary_tools", "shared", "subagent", 513, "link_limit"},
+		{"compaction_tools", "shared", "compaction", 513, "link_limit"},
+		{"identity_conflict", "shared", "turn", 513, "identity_conflict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"client_metadata":{"thread_id":%q,"request_kind":%q},"input":[%s]}`, tc.thread, tc.kind, strings.Join(results[:tc.count], ","))
+			headers := make(http.Header)
+			if tc.reason == "identity_conflict" {
+				headers.Set("thread-id", "other-thread")
+			}
+			repo := captureIdentityCompatRecord(t, body, headers)
+			require.Empty(t, repo.inputs[0])
+			for _, record := range []service.RequestRecord{repo.begins[0], repo.finishes[0]} {
+				require.LessOrEqual(t, len(record.Links), 512)
+				if tc.reason == "" {
+					require.Equal(t, "pending", record.AssociationState)
+					require.Nil(t, record.AssociationReason)
+				} else {
+					require.Equal(t, "conflict", record.AssociationState)
+					require.NotNil(t, record.AssociationReason)
+					require.Equal(t, tc.reason, *record.AssociationReason)
+				}
+			}
+			if tc.reason == "" {
+				require.Len(t, repo.begins[0].Links, tc.count)
+			}
+			if tc.name == "within_budget" {
+				require.Nil(t, repo.finishes[0].CaptureIssueCode)
+			} else {
+				require.Equal(t, "partial", repo.finishes[0].CaptureState)
+				require.NotNil(t, repo.finishes[0].CaptureIssueCode)
+				require.Equal(t, "link_limit", *repo.finishes[0].CaptureIssueCode)
+			}
+		})
+	}
+}
+
+// TestRequestContentLargeUserInput 验证大量用户消息触及扫描上限时仍保留独立提问。
+func TestRequestContentLargeUserInput(t *testing.T) {
+	body := `{"input":[` + strings.Repeat(`{"role":"user","content":"question"},`, 512) + `{"role":"user","content":"end"}]}`
+	repo := captureIdentityCompatRecord(t, body, nil)
+	require.NotEmpty(t, repo.inputs[0])
+	for _, record := range []service.RequestRecord{repo.begins[0], repo.finishes[0]} {
+		require.Equal(t, "root", record.CallRole)
+		require.Equal(t, "pending", record.AssociationState)
+		require.Nil(t, record.AssociationReason)
+	}
 }
 
 // TestRequestContentIdentityCompatAuxiliaryInput 验证压缩、记忆和预热不重复留存历史，子代理任务仍留存但保持辅助分类。

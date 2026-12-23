@@ -5,12 +5,33 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+// TestRequestTurnSchedulerYieldsNearDeadline 验证批次只剩很短的时间时，不再启动新事务，未执行项归还队列。
+func TestRequestTurnSchedulerYieldsNearDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		work, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		jobs := []turnAggregationJob{{id: 1}, {id: 2}, {id: 3}}
+		var released []turnAggregationJob
+		done, err := runTurnAggregationJobs(work, context.Background(), jobs, func(ctx context.Context, id int64) error {
+			time.Sleep(190 * time.Millisecond)
+			return ctx.Err()
+		}, func(_ context.Context, items []turnAggregationJob) error {
+			released = items
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, done)
+		require.Equal(t, jobs[1:], released)
+	})
+}
 
 // TestRequestTurnSchedulerContinuesAfterFailure 验证单条数据库失败不会中断后续记录且错误不泄露正文。
 func TestRequestTurnSchedulerContinuesAfterFailure(t *testing.T) {

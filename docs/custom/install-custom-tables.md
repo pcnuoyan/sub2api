@@ -4,6 +4,8 @@
 
 此历史脚本仅收录 `900001～900005`。已有实例通过 `900009` 初始化[管理员菜单白名单](admin-menu-permissions.md)，默认仅授权首位有效管理员。新安装在创建初始管理员时写入名单。
 
+[内容记录](request-content.md#数据表与迁移)的 900006～900008 和 900010～900013 随相应版本首次启动自动执行。本脚本不包含这些迁移，也不处理积压调用。
+
 在 Navicat、DBeaver、DataGrip 或其他 PostgreSQL 数据库客户端中，连接目标 Sub2API 数据库，打开 `install-custom-tables.sql`，全选并执行完整内容。
 
 文件为单条 PostgreSQL `DO` 语句，不含 `psql` 专用指令，不需要上传服务器或执行命令行。目标业务表应位于 `public` schema。

@@ -1,4 +1,4 @@
-import type { ContentPage, ContentPart, RequestRecord, RequestRecordList } from '@/api/admin/requestRecords'
+import type { ContentPage, ContentPart, RequestRecord, RequestRecordList, RequestRecordStats } from '@/api/admin/requestRecords'
 import type { RequestTurn, RequestTurnDetail, RequestTurnList } from '@/api/admin/requestTurns'
 
 export function recordFixture(overrides: Partial<RequestRecord> = {}): RequestRecord {
@@ -30,6 +30,14 @@ export function contentFixture(overrides: Partial<ContentPage> = {}): ContentPag
 
 export function listFixture(overrides: Partial<RequestRecordList> = {}): RequestRecordList {
   return { items: [recordFixture()], next_cursor: '', has_more: false, page_size: 20, page: 1, total: 1, total_pages: 1, snapshot: 'snapshot-one', ...overrides }
+}
+
+export function statsFixture(overrides: Partial<RequestRecordStats> = {}): RequestRecordStats {
+  return {
+    pending_records: 8, pending_roots: 2, pending_summaries: 3, oldest_pending_seconds: 19,
+    backlog_sampled_at: 1796778000, backlog_stale: 0, aggregation_failed: 0, dropped: 0, write_failed: 0,
+    ...overrides
+  }
 }
 
 export function deferred<T>() {

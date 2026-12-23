@@ -3,6 +3,13 @@ export default {
   turnSearch: 'Search user, API key name or request ID…', userKey: 'User / API key',
   totalTurns: '{count} questions', totalCalls: '{count} calls', historyLabel: 'Call scope',
   history: { all: 'All calls', new: 'New captures', historical: 'Historical records' },
+  backlog: {
+    stalled: 'Grouping errors persist and question summaries have stopped updating.',
+    growing: 'The grouping backlog is growing. Some records may take longer to appear.',
+    delayed: 'Grouping is delayed. Some questions or replies may be out of date.',
+    details: 'Pending calls: {records} (including {roots} root requests) · Pending question summaries: {summaries} · Longest wait: {seconds} s',
+    unavailable: 'Grouping statistics are temporarily unavailable. The current backlog is unknown.',
+  },
   unlinkedHint: 'Calls awaiting association, association conflicts and historical records are shown here. Unlinked does not mean execution failed.',
   associations: { linked: 'Linked', pending: 'Awaiting association', unlinked: 'Unlinked', conflict: 'Association conflict', historical: 'Historical record' },
   callRoles: { root: 'Root request', continuation: 'Continuation', tool_continuation: 'Tool continuation', assistant_continuation: 'Assistant continuation', subagent: 'Subagent call', auxiliary: 'Auxiliary call', unknown: 'Unknown role' },

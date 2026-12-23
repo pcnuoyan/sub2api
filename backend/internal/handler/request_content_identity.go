@@ -29,7 +29,8 @@ func contentIdentityHeaders(headers http.Header) http.Header {
 	return out
 }
 
-func applyContentIdentity(record *service.RequestRecord, identity requestcontent.Identity, inputState string, options captureIdentityOptions) {
+// applyContentIdentity 保存原始请求身份，并返回提取或补全作用域时发生的引用采集异常。
+func applyContentIdentity(record *service.RequestRecord, identity requestcontent.Identity, inputState string, options captureIdentityOptions) string {
 	record.SchemaVersion = 2
 	record.OriginalThreadID = contentString(identity.ThreadID, 255)
 	record.OriginalTurnID = contentString(identity.TurnID, 255)
@@ -57,7 +58,16 @@ func applyContentIdentity(record *service.RequestRecord, identity requestcontent
 		record.AssociationState = "conflict"
 		record.AssociationReason = contentString("identity_conflict", 64)
 	}
-	appendContentReferences(record, identity.References)
+	if !appendContentReferences(record, identity.References) {
+		identity.ReferenceIssue = "link_limit"
+	}
+	// 工具结果可能属于不同提问，截断后的来源不能作为归组证据。必须在 Begin 前隔离，
+	// 避免响应结束前就被后台挂入某一提问。用户输入块超限不影响独立提问的归属。
+	if inputState == "tool_continuation" && identity.ReferenceIssue == "link_limit" && record.AssociationState != "conflict" {
+		record.AssociationState = "conflict"
+		record.AssociationReason = contentString("link_limit", 64)
+	}
+	return identity.ReferenceIssue
 }
 
 // appendContentReferences 在输入与输出之间共用引用预算，只保存客户端命名空间的引用。
@@ -67,7 +77,7 @@ func appendContentReferences(record *service.RequestRecord, references []request
 	for _, link := range record.Links {
 		key := link.RefKind + ":" + link.RefRole + ":" + link.RefValue
 		seen[key] = link
-		used += len(key) + contentReferenceScopeBytes(link)
+		used += contentReferenceBytes(link)
 	}
 	for _, ref := range references {
 		key := ref.Kind + ":" + ref.Role + ":" + ref.Value
@@ -102,7 +112,7 @@ func appendContentReferences(record *service.RequestRecord, references []request
 			}
 			continue
 		}
-		size := len(key) + contentReferenceScopeBytes(link)
+		size := contentReferenceBytes(link)
 		if len(record.Links) >= 512 || used+size > 64<<10 {
 			return false
 		}
@@ -113,11 +123,13 @@ func appendContentReferences(record *service.RequestRecord, references []request
 	return true
 }
 
-func contentReferenceScopeBytes(link service.RequestRecordLink) int {
-	if link.ScopeKind == nil || link.ScopeValue == nil {
-		return 0
+// contentReferenceBytes 与服务层 normalizeTurnCapture 的预算一致，避免输出引用挤占输入来源的额度。
+func contentReferenceBytes(link service.RequestRecordLink) int {
+	size := len(link.RefValue) + 64
+	if link.ScopeValue != nil {
+		size += len(*link.ScopeValue)
 	}
-	return len(*link.ScopeKind) + len(*link.ScopeValue)
+	return size
 }
 
 func sameContentReferenceScope(a, b service.RequestRecordLink) bool {

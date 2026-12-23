@@ -28,8 +28,22 @@ func parentIdentityCTE(seed, user, key, protocol string) string {
 	return `WITH RECURSIVE parent_identities(thread_id,turn_id,depth) AS (` + seed + ` UNION SELECT l.scope_value::text,l.ref_value::text,pi.depth+1 FROM parent_identities pi JOIN request_records pr ON pr.user_id=` + user + ` AND pr.api_key_id=` + key + ` AND pr.protocol=` + protocol + ` AND pr.original_thread_id=pi.thread_id AND pr.original_turn_id=pi.turn_id JOIN request_record_links l ON l.record_id=pr.id AND l.ref_kind='parent_turn' AND l.ref_role='consumed' AND l.ref_namespace='client' AND l.scope_kind='thread' WHERE pi.depth<32 AND pr.call_role='auxiliary')`
 }
 
+// deletedParentIdentityPredicate 统一判断读取、迟到写入和清理时的父身份是否已失效。
+// 已有明确根调用时，同名但未归组的冲突主输入不能代表该父提问。嵌套父代理仍逐个核对。
 func deletedParentIdentityPredicate(user, key, protocol string, includeUnconfirmed bool) string {
-	deleted := `EXISTS(SELECT 1 FROM request_turns pt WHERE pt.user_id=` + user + ` AND pt.api_key_id=` + key + ` AND pt.protocol=` + protocol + ` AND pt.external_thread_id=pi.thread_id AND pt.external_turn_id=pi.turn_id AND (pt.deleted_at IS NOT NULL OR pt.expires_at<=NOW())) OR EXISTS(SELECT 1 FROM request_records pr LEFT JOIN request_turns pt ON pt.id=pr.turn_id WHERE pr.user_id=` + user + ` AND pr.api_key_id=` + key + ` AND pr.protocol=` + protocol + ` AND pr.original_thread_id=pi.thread_id AND pr.original_turn_id=pi.turn_id AND (pr.deleted_at IS NOT NULL OR pr.expires_at<=NOW() OR pt.deleted_at IS NOT NULL OR pt.expires_at<=NOW()))`
+	deleted := `EXISTS(SELECT 1 FROM request_turns pt WHERE pt.user_id=` + user + ` AND pt.api_key_id=` + key + ` AND pt.protocol=` + protocol + ` AND pt.external_thread_id=pi.thread_id AND pt.external_turn_id=pi.turn_id AND (pt.deleted_at IS NOT NULL OR pt.expires_at<=NOW()))
+	OR EXISTS(
+		SELECT 1 FROM request_records pr LEFT JOIN request_turns pt ON pt.id=pr.turn_id
+		WHERE pr.user_id=` + user + ` AND pr.api_key_id=` + key + ` AND pr.protocol=` + protocol + `
+		  AND pr.original_thread_id=pi.thread_id AND pr.original_turn_id=pi.turn_id
+		  AND (pr.deleted_at IS NOT NULL OR pr.expires_at<=NOW() OR pt.deleted_at IS NOT NULL OR pt.expires_at<=NOW())
+		  AND NOT (pr.turn_id IS NULL AND pr.call_role='root' AND pr.association_state='conflict' AND EXISTS (
+			SELECT 1 FROM request_turns rt
+			WHERE rt.user_id=pr.user_id AND rt.api_key_id=pr.api_key_id AND rt.protocol=pr.protocol
+			  AND rt.external_thread_id=pr.original_thread_id AND rt.external_turn_id=pr.original_turn_id
+			  AND rt.root_record_id<>pr.id AND ` + turnVisible("rt") + `
+		  ))
+	)`
 	if !includeUnconfirmed {
 		return deleted
 	}
@@ -164,7 +178,7 @@ func persistTurnFacts(ctx context.Context, tx *sql.Tx, id int64, rec *service.Re
 		phases = []string{}
 	}
 	raw, _ := json.Marshal(phases)
-	_, err := tx.ExecContext(ctx, `UPDATE request_records SET original_thread_id=COALESCE(original_thread_id,$2),original_turn_id=COALESCE(original_turn_id,$3),identity_source=COALESCE(identity_source,$4),client_message_id=COALESCE(client_message_id,$5),client_response_id=COALESCE($6,client_response_id),previous_response_id=COALESCE(previous_response_id,$7),request_kind=COALESCE(request_kind,$8),call_role=$9,ws_connection_id=COALESCE(ws_connection_id,$10::uuid),ws_turn_sequence=COALESCE(ws_turn_sequence,$11),association_state=CASE WHEN association_state='linked' THEN 'linked' WHEN association_state='conflict' THEN 'conflict' ELSE $12 END,association_reason=COALESCE($13,association_reason),completion_evidence=$14,protocol_stop_reason=$15,delivery_state=$16,observed_phases=$17::jsonb,data_version=data_version+1,aggregate_retry_after=NULL,schema_version=2 WHERE id=$1`, id, rec.OriginalThreadID, rec.OriginalTurnID, rec.IdentitySource, rec.ClientMessageID, rec.ClientResponseID, rec.PreviousResponseID, rec.RequestKind, role, rec.WSConnectionID, rec.WSTurnSequence, state, rec.AssociationReason, evidence, rec.ProtocolStopReason, delivery, string(raw))
+	_, err := tx.ExecContext(ctx, `UPDATE request_records SET original_thread_id=COALESCE(original_thread_id,$2),original_turn_id=COALESCE(original_turn_id,$3),identity_source=COALESCE(identity_source,$4),client_message_id=COALESCE(client_message_id,$5),client_response_id=COALESCE($6,client_response_id),previous_response_id=COALESCE(previous_response_id,$7),request_kind=COALESCE(request_kind,$8),call_role=$9,ws_connection_id=COALESCE(ws_connection_id,$10::uuid),ws_turn_sequence=COALESCE(ws_turn_sequence,$11),association_state=CASE WHEN association_state='linked' THEN 'linked' WHEN association_state='conflict' THEN 'conflict' ELSE $12 END,association_reason=COALESCE($13,association_reason),completion_evidence=$14,protocol_stop_reason=$15,delivery_state=$16,observed_phases=$17::jsonb,data_version=data_version+1,aggregate_retry_after=NULL,aggregate_waiting_since=NULL,schema_version=2 WHERE id=$1`, id, rec.OriginalThreadID, rec.OriginalTurnID, rec.IdentitySource, rec.ClientMessageID, rec.ClientResponseID, rec.PreviousResponseID, rec.RequestKind, role, rec.WSConnectionID, rec.WSTurnSequence, state, rec.AssociationReason, evidence, rec.ProtocolStopReason, delivery, string(raw))
 	if err != nil {
 		return err
 	}
@@ -199,7 +213,7 @@ func tombstoneRecords(ctx context.Context, tx *sql.Tx, ids []int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM request_record_contents WHERE record_id=ANY($1)`, pq.Array(ids)); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE request_records SET deleted_at=COALESCE(deleted_at,NOW()),purge_after=COALESCE(purge_after,NOW()+INTERVAL '7 days'),user_name='',api_key_name='',account_name=NULL,group_name=NULL,metadata='{}'::jsonb,aggregate_retry_after=NULL,aggregated_version=data_version,updated_at=NOW() WHERE id=ANY($1)`, pq.Array(ids))
+	_, err := tx.ExecContext(ctx, `UPDATE request_records SET deleted_at=COALESCE(deleted_at,NOW()),purge_after=COALESCE(purge_after,NOW()+INTERVAL '7 days'),user_name='',api_key_name='',account_name=NULL,group_name=NULL,metadata='{}'::jsonb,aggregate_retry_after=NULL,aggregate_waiting_since=NULL,aggregated_version=data_version,updated_at=NOW() WHERE id=ANY($1)`, pq.Array(ids))
 	if err != nil {
 		return err
 	}
@@ -220,18 +234,39 @@ func (r *requestContentRepository) cleanupTurnsAndRecords(ctx context.Context, l
 	if _, err = tx.ExecContext(ctx, `WITH due AS (SELECT id FROM request_turns WHERE deleted_at IS NULL AND expires_at<=NOW() ORDER BY expires_at,id LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE request_turns t SET deleted_at=NOW(),purge_after=NOW()+INTERVAL '7 days',input_record_id=NULL,final_record_id=NULL,aggregate_version=aggregate_version+1 FROM due WHERE t.id=due.id`, limit); err != nil {
 		return 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT r.id FROM request_records r WHERE r.deleted_at IS NULL AND ((r.turn_id IS NULL AND r.expires_at<=NOW()) OR EXISTS(SELECT 1 FROM request_turns t WHERE t.id=r.turn_id AND t.deleted_at IS NOT NULL) OR `+deletedParentTurnExists("r", false)+`) ORDER BY r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED`, limit)
+	// 嵌套父身份失效时，辅助调用自身所属的提问可能仍可见。与归组一样先锁父提问，
+	// 再锁调用，繁忙的提问留给下一批，避免清理正文与登记汇总分开提交。
+	rows, err := tx.QueryContext(ctx, `WITH due AS MATERIALIZED (
+		SELECT r.id,r.turn_id,r.xmin AS row_version FROM request_records r WHERE r.deleted_at IS NULL AND (
+			(r.turn_id IS NULL AND r.expires_at<=NOW())
+			OR EXISTS(SELECT 1 FROM request_turns t WHERE t.id=r.turn_id AND t.deleted_at IS NOT NULL)
+			OR `+deletedParentTurnExists("r", false)+`
+		) ORDER BY r.id LIMIT $1
+	), parents AS MATERIALIZED (
+		SELECT t.id,(`+turnVisible("t")+`) AS visible FROM request_turns t
+		WHERE t.id IN (SELECT turn_id FROM due) ORDER BY t.id FOR UPDATE SKIP LOCKED
+	)
+	SELECT r.id,CASE WHEN p.visible THEN p.id END AS active_turn_id FROM due d
+	JOIN request_records r ON r.id=d.id LEFT JOIN parents p ON p.id=d.turn_id
+	WHERE r.xmin=d.row_version
+	  AND (d.turn_id IS NULL OR p.id IS NOT NULL)
+	ORDER BY r.id FOR UPDATE OF r SKIP LOCKED`, limit)
 	if err != nil {
 		return 0, err
 	}
 	ids := []int64{}
+	removedAuxiliary := make(map[int64][]int64)
 	for rows.Next() {
 		var id int64
-		if err = rows.Scan(&id); err != nil {
+		var activeTurn sql.NullInt64
+		if err = rows.Scan(&id, &activeTurn); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		ids = append(ids, id)
+		if activeTurn.Valid {
+			removedAuxiliary[activeTurn.Int64] = append(removedAuxiliary[activeTurn.Int64], id)
+		}
 	}
 	err = rows.Err()
 	rows.Close()
@@ -240,6 +275,11 @@ func (r *requestContentRepository) cleanupTurnsAndRecords(ctx context.Context, l
 	}
 	if err = tombstoneRecords(ctx, tx, ids); err != nil {
 		return 0, err
+	}
+	for turnID, removed := range removedAuxiliary {
+		if err = queueInvalidatedTurn(ctx, tx, turnID, removed, true); err != nil {
+			return 0, err
+		}
 	}
 	// 先移除已过保护期的关联引用再清除最小标记；仍有合法待办时不物理删除。
 	if _, err = tx.ExecContext(ctx, `WITH due AS (SELECT r.id FROM request_records r WHERE r.deleted_at IS NOT NULL AND r.purge_after<=NOW() AND NOT EXISTS(SELECT 1 FROM request_record_links l WHERE l.target_record_id=r.id AND l.relation_state='pending' AND l.resolve_deadline>NOW()) ORDER BY r.id LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM request_records r USING due WHERE r.id=due.id`, limit); err != nil {

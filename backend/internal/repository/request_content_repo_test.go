@@ -96,7 +96,8 @@ func TestRequestContentCleanupUsesDatabaseClock(t *testing.T) {
 	repo := NewRequestContentRepository(db)
 	mock.ExpectBegin()
 	mock.ExpectExec(`WITH due AS .*expires_at<=NOW\(\).*FOR UPDATE SKIP LOCKED.*UPDATE request_turns`).WithArgs(500).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(`SELECT r.id FROM request_records r WHERE r.deleted_at IS NULL.*r.turn_id IS NULL AND r.expires_at<=NOW\(\).*FOR UPDATE OF r SKIP LOCKED`).WithArgs(500).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7).AddRow(8))
+	mock.ExpectQuery(`WITH due AS MATERIALIZED .*r.turn_id IS NULL AND r.expires_at<=NOW\(\).*parents AS MATERIALIZED .*FOR UPDATE SKIP LOCKED.*FOR UPDATE OF r SKIP LOCKED`).
+		WithArgs(500).WillReturnRows(sqlmock.NewRows([]string{"id", "active_turn_id"}).AddRow(7, nil).AddRow(8, nil))
 	mock.ExpectExec(`DELETE FROM request_record_contents`).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectExec(`UPDATE request_records SET deleted_at=COALESCE`).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectExec(`UPDATE request_record_links SET relation_state='expired'`).WillReturnResult(sqlmock.NewResult(0, 2))

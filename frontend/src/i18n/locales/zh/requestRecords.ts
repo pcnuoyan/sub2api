@@ -3,6 +3,13 @@ export default {
   turnSearch: '搜索用户、API Key 名称或请求 ID…', userKey: '用户 / API Key',
   totalTurns: '共 {count} 条提问', totalCalls: '共 {count} 次调用', historyLabel: '调用范围',
   history: { all: '全部调用', new: '新采集记录', historical: '历史记录' },
+  backlog: {
+    stalled: '归组任务持续出错，提问汇总没有进展。',
+    growing: '归组积压持续增加，部分记录可能延迟显示。',
+    delayed: '内容记录归组延迟，部分提问或回复可能尚未更新。',
+    details: '待处理调用 {records} 次（含 {roots} 个根请求） · 待汇总提问 {summaries} 条 · 最长等待 {seconds} 秒',
+    unavailable: '归组统计暂时不可用，当前待处理数量未知。',
+  },
   unlinkedHint: '这里展示尚未归入提问的调用，包括等待关联、关联冲突和历史记录；未关联不代表执行失败。',
   associations: { linked: '已关联', pending: '等待关联', unlinked: '未能关联', conflict: '关联冲突', historical: '历史记录' },
   callRoles: { root: '根请求', continuation: '后续调用', tool_continuation: '工具续轮', assistant_continuation: '助手续写', subagent: '子代理调用', auxiliary: '辅助调用', unknown: '角色未知' },

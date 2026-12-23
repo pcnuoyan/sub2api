@@ -59,9 +59,13 @@ interface TurnOutputCandidate {
 
 有已确认来源时返回 `final_output`；没有确认来源但只有一个可展示来源时返回 `unconfirmed_output`。这两种情况下详情的候选数组及候选分页信息为空。多个未确认来源只返回元数据首页，由用户选一条读取；选择候选不会把它确认为最终回复。前端不按时间选择最终来源，也不把辅助调用输出当作主回复。
 
+只有 `association_state=linked` 的主调用可作为提问回复。来源发生冲突时，同一提问内直接或间接依赖它的已关联调用也标记为冲突。即使保留旧 `turn_id`，这些调用也不再出现在候选列表中，指定其 `record_id` 读取提问输出会被拒绝。原调用仍受原有权限和保留期限约束。
+
 正文来源参数名称是 **`record_id`**。输入可省略，服务端使用 `input_record_id`；输出省略时要求已有 `final_record_id`，选看未确认来源时必须传相应调用 ID。服务端检查该调用属于有效提问、方向正确且允许展示。来源含明确 `final_answer` 时先按阶段过滤再分页，避免混入其他阶段。
 
 `content_version` 是详情中的 `aggregate_version` 数值，可随正文请求提交。正文游标还绑定提问版本、来源调用、调用事实版本、方向及选定阶段；候选游标绑定提问和聚合版本。版本或来源变化返回409 `CONTENT_SOURCE_CHANGED`，前端清空旧正文并重新读取详情，不跨版本拼接。到期或删除返回404。
+
+调用归组与提问汇总分两个事务提交。刷新后可能已看到新提问或调用，而 `call_count`、`tool_call_count`、`last_event_at` 仍待更新。主调用变更时会先推进 `aggregate_version`，清空 `final_record_id`，暂时返回 `in_progress`。清理辅助调用会登记重新汇总，若未影响主调用则保留已确认的主回复。汇总提交时版本再次推进，客户端不应假设版本号每次只增加 1。数据库内部的 `recompute_pending_at` 和 `recompute_waiting_since` 不作为接口字段返回。
 
 ## 原始调用接口
 
@@ -76,7 +80,9 @@ interface TurnOutputCandidate {
 | `PATCH /:id/retention` | 未关联调用使用 `RetentionUpdate`；已关联调用拒绝，返回409 `TURN_MANAGED` 和 `metadata.turn_id`。 |
 | `DELETE /:id` | 未关联调用清除正文并生成删除标记；已关联调用返回409 `TURN_MANAGED`，不会自动扩为删除整条提问。 |
 | `GET /config`、`PUT /config` | 内容采集配置接口继续存在，见下文。新列表顶部不提供设置按钮。 |
-| `GET /stats` | 当前进程累计 `{dropped,write_failed}`，不含正文或凭据；重启归零。后台归组/清理失败也会计入失败计数，不能将其当作丢失正文条数。 |
+| `GET /stats` | 返回数字字段。进程计数为 `dropped`、`write_failed`、`aggregation_failed`。积压快照包含 `pending_roots`、`pending_records`、`pending_summaries`、`oldest_pending_seconds` 和 `backlog_sampled_at`。`backlog_stale=1` 时快照不可用或已过期。有效快照中 `backlog_alert` 表示当前告警，`backlog_growing` 和 `backlog_stalled` 分别表示持续增长和汇总停滞，均为 0 或 1。详见[积压统计](request-content.md#升级后观察积压)。 |
+
+汇总任务和无消费引用的归组重试从本轮首次就绪起计入 `oldest_pending_seconds`，失败后的退避或重复领取不重置等待时间。内部字段 `aggregate_waiting_since` 不随调用详情返回。单条任务等待达到 300 秒即触发 `backlog_alert`，即使同时有其他汇总成功，此时 `backlog_stalled` 仍可能为 0。
 
 `association`：
 
@@ -137,10 +143,13 @@ interface RequestRecordList {
 
 - 工具搜索结果只保存调用标识；代理消息、压缩、配置更新和工具声明作为续轮边界，不回溯旧用户文字。明确 `compaction/memory/prewarm` 请求不保存历史输入，子代理任务文字仍可保存在辅助调用中。
 - 仅有完整且无冲突的父线程、父轮次时，才使用 `parent_turn` 引用跨线程归组；同用户、同 API Key、同协议边界保持不变。辅助调用和它的工具待办不阻塞主回复，也不能替换主输入/最终回复。缺少可靠身份或主输入 message ID 冲突时仍单独保留。
+- 同名嵌套父调用尚在排队时，先等待其归属明确。父调用分属不同提问时标记 `source_conflict`。后续主调用经辅助调用引用了旧回复时，旧回复也会失去最终回复资格。
+- 工具结果输入引用超过 512 条或总预算 64 KiB 时，保留 `link_limit` 并阻止依据截断的引用归组。独立用户输入和仅输出引用超限不受此归组限制。
 - Chat Completions、Messages、Gemini 仅在存在明确线程和工具调用 ID 时配对工具关系；Chat/Gemini 明确正常停止、全部候选结束且无工具待办时使用 `protocol_end`，截断和缺少结束证据不会升级为完成。
-- 后台每批最多50条，默认新版本/旧重试配额40/10，可借用空位；总处理预算2秒、单项最多1秒。缺来源重试按调用年龄退避为2/10/30/60秒，窗口24小时，明确来源到达时唤醒。单条错误不阻断整批，日志只汇总固定错误分类。
+- 每批最多领取 50 条调用，默认未归组根调用、其他新版本、旧重试各占 20、20、10 条，可借用空位。每批最多汇总 50 个提问，同一提问合并计算。两阶段共用 2 秒预算，单项最多 1 秒。
+- 缺来源重试按调用年龄退避 2/10/30/60 秒，等待窗口为 24 小时。调用与引用按同一事务开始时间判断截止点。首次处理已超窗的续轮、辅助调用仅凭截止时间内的明确来源关联。唯一且仍在排队的父调用可在截止前登记。处于 `pending/waiting_source` 的调用仅在已登记的必需来源逐项匹配时可跨窗继续归组。来源仍在排队时，两次复验的原因依次为 `waiting_aggregation`、`waiting_aggregation_last`。仍有输入块的积压根调用可单独补建，身份或期限冲突不合并。
 - 删除保护沿明确父身份检查最多32层，超过上限或循环时保守拒绝读取和新增正文，但清理只依据确认的删除或到期状态，不因关联无法确认而删除正文。
-- `900008_custom_request_turn_reliability.sql` 新增调度索引，只重新排队旧辅助调用的 `identity_input_conflict`；不改写900006/900007，不补造历史遗漏内容。
+- 900008 仅重排旧辅助调用的 `identity_input_conflict`。900010 仅重排符合条件的超时根调用。900011 保存首次汇总失败前的等待起点。900012 恢复丢失的复验任务、复查冲突来源的直接引用，并为仍有辅助调用删除标记且计数不符的有效提问登记汇总。900013 保留无引用重试等待起点，并撤销仍有明确引用指向已删除辅助来源的失效回复。详见[迁移说明](request-content.md#数据表与迁移)。
 
 | HTTP | reason | 客户端处理 |
 | --- | --- | --- |

@@ -146,6 +146,7 @@ func beginContentCapture(svc *service.RequestContentService, c *gin.Context, key
 		options = captureOptions[0]
 	}
 	identity := requestcontent.ExtractIdentity(protocol, body, options.headers, options.firstFrame)
+	referenceIssue := applyContentIdentity(&record, identity, input.InputState, options)
 	// 辅助压缩、记忆和预热请求可能重放完整历史，不把其中的旧用户文字再次采集。
 	switch identity.RequestKind {
 	case "compaction", "memory", "prewarm":
@@ -157,9 +158,8 @@ func beginContentCapture(svc *service.RequestContentService, c *gin.Context, key
 	if input.InputIssue != "" {
 		record.Metadata["input_issue"] = input.InputIssue
 	}
-	applyContentIdentity(&record, identity, input.InputState, options)
-	if input.Content.Issue == "" && identity.ReferenceIssue != "" {
-		input.Content.Issue = identity.ReferenceIssue
+	if input.Content.Issue == "" {
+		input.Content.Issue = referenceIssue
 	}
 	if key.Group != nil {
 		record.GroupName = contentString(key.Group.Name, 255)

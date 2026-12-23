@@ -52,24 +52,33 @@ type requestContentEvent struct {
 
 // RequestContentService 用有界异步队列隔离正文存储与业务转发。
 type RequestContentService struct {
-	repo          RequestContentRepository
-	config        atomic.Pointer[RequestContentConfig]
-	events        chan requestContentEvent
-	stop          chan struct{}
-	done          chan struct{}
-	aggregateDone chan struct{}
-	disabled      bool
-	mu            sync.Mutex
-	stopped       bool
-	pendingBytes  int64
-	dropped       atomic.Uint64
-	failed        atomic.Uint64
-	ctx           context.Context
-	cancel        context.CancelFunc
+	repo               RequestContentRepository
+	config             atomic.Pointer[RequestContentConfig]
+	events             chan requestContentEvent
+	stop               chan struct{}
+	done               chan struct{}
+	aggregateDone      chan struct{}
+	aggregateWake      chan struct{}
+	monitorDone        chan struct{}
+	backlog            atomic.Pointer[turnBacklogSample]
+	aggregationFailed  atomic.Uint64
+	summariesCompleted atomic.Uint64
+	disabled           bool
+	mu                 sync.Mutex
+	stopped            bool
+	pendingBytes       int64
+	dropped            atomic.Uint64
+	failed             atomic.Uint64
+	ctx                context.Context
+	cancel             context.CancelFunc
 }
 
 func NewRequestContentService(repo RequestContentRepository) *RequestContentService {
-	s := &RequestContentService{repo: repo, events: make(chan requestContentEvent, 128), stop: make(chan struct{}), done: make(chan struct{}), aggregateDone: make(chan struct{}), disabled: os.Getenv("REQUEST_CONTENT_MODULE_DISABLED") == "1"}
+	s := &RequestContentService{
+		repo: repo, events: make(chan requestContentEvent, 128), stop: make(chan struct{}),
+		done: make(chan struct{}), aggregateDone: make(chan struct{}), aggregateWake: make(chan struct{}, 1),
+		monitorDone: make(chan struct{}), disabled: os.Getenv("REQUEST_CONTENT_MODULE_DISABLED") == "1",
+	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	c := DefaultRequestContentConfig()
 	s.config.Store(&c)
@@ -82,6 +91,7 @@ func NewRequestContentService(repo RequestContentRepository) *RequestContentServ
 	}
 	go s.run()
 	go s.runTurnAggregator()
+	go s.monitorTurnBacklog()
 	return s
 }
 
@@ -105,10 +115,6 @@ func (s *RequestContentService) CountDroppedCapture() {
 		s.dropped.Add(1)
 	}
 }
-func (s *RequestContentService) Stats() map[string]uint64 {
-	return map[string]uint64{"dropped": s.dropped.Load(), "write_failed": s.failed.Load()}
-}
-
 func (s *RequestContentService) enqueue(e requestContentEvent) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -351,6 +357,9 @@ func (s *RequestContentService) process(e requestContentEvent) {
 	} else if e.handle.id > 0 {
 		err = s.repo.Finish(ctx, e.handle.id, &e.record, e.parts)
 	}
+	if err == nil && e.handle.id > 0 {
+		s.wakeTurnAggregator()
+	}
 	if err != nil && !errors.Is(err, ErrRequestContentNotFound) {
 		s.failed.Add(1)
 		log.Printf("[request_content] 持久化失败，计数=%d；未记录正文或数据库错误详情", s.failed.Load())
@@ -435,6 +444,12 @@ func (s *RequestContentService) Stop() {
 	select {
 	case <-s.aggregateDone:
 	case <-time.After(time.Second):
+	}
+	if s.monitorDone != nil {
+		select {
+		case <-s.monitorDone:
+		case <-time.After(time.Second):
+		}
 	}
 }
 

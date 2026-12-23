@@ -25,7 +25,25 @@
 
 原表由 `backend/migrations/900006_custom_request_content_logs.sql` 创建；`900007_custom_request_turns.sql` 增加两张表及关联、版本、删除标记字段，并调整默认期限CHECK，使已归组调用能够镜像根提问的到期值。后续追加 `900008_custom_request_turn_reliability.sql`，增加调度索引并仅重新排队旧辅助调用的 `identity_input_conflict`；不改写900006/900007，不补造历史遗漏正文。
 
-迁移由原有迁移执行器在用户切换并启动新应用时执行。只加载新镜像不会执行迁移。不要手工建同名表后再让未登记的同一迁移重复执行。历史调用默认标记为 `historical`，不推测归组、不回填缺失正文或阶段。
+[`900010_custom_request_turn_backlog.sql`](../../backend/migrations/900010_custom_request_turn_backlog.sql) 为提问增加待汇总时间 `recompute_pending_at`，并为任务领取、工具统计和未解决引用增加局部索引。它只重新排队 `schema_version=2`、未归组、状态为 `unlinked/association_timeout` 且仍有输入块的根调用。以下情况会跳过。
+
+- 调用或同范围的提问身份已删除、已过期。
+- 仍有身份冲突、无效身份或引用超限的异常标记。
+- `historical` 调用，以及已经判定关联超时的续轮、辅助调用。
+
+旧版本可能用超时原因覆盖更早的异常原因。后台依据仍可用的证据重新核对身份和保留期限，发生冲突时不合并。迁移不改正文或期限，重新排队的数量也不等于最终新增提问数。
+
+[`900011_custom_request_turn_summary_wait.sql`](../../backend/migrations/900011_custom_request_turn_summary_wait.sql) 增加可空的 `recompute_waiting_since`。首次汇总失败时保留原待办时间，后续退避只推迟执行时间。升级前已丢失的等待时长无法还原。
+
+[`900012_custom_request_turn_recheck.sql`](../../backend/migrations/900012_custom_request_turn_recheck.sql) 将三类旧异常交给后台处理，不修改正文和保留期限。
+
+- 对仍在等待来源、引用已过期且失去调度的调用，恢复一次复验机会。保留原登记时间，缺失或晚于截止时间的证据不能用来补挂。
+- 对已经引用同一提问内冲突来源的调用，重新核对归属。原始冲突标记和已定案的超时记录保持不变。
+- 对仍有辅助调用删除标记且调用数与现存记录不符的有效提问，重新汇总。已清除删除标记的旧记录不在此次修复范围内。
+
+[`900013_custom_request_turn_recovery.sql`](../../backend/migrations/900013_custom_request_turn_recovery.sql) 增加可空的 `request_records.aggregate_waiting_since`，保存无引用重试被领取前的就绪时间。对于仍有删除标记的辅助调用，迁移沿同一提问中已登记的引用标记下游冲突。影响主调用时立即撤销失效回复，并安排重新汇总。保留原始调用正文、期限和既有汇总退避。已物理清除的正文无法恢复。
+
+迁移在首次启动含该迁移的新版本时自动执行。只加载镜像不会执行迁移，无需手工建表或重放 SQL。建索引期间可能短暂阻塞相关表写入，数据量大时宜在低峰切换。
 
 ## 实际协议范围
 
@@ -63,7 +81,7 @@
 {"version":1,"enabled":false,"retention_days":30,"max_text_bytes":1048576}
 ```
 
-900007/900008 不覆盖已有配置。获准管理员可调用 `GET/PUT /api/v1/admin/request-records/config` 维护采集配置。新列表没有原“记录设置”入口。其他进程每分钟同步采集配置，当前进程通过 API 更新立即生效。修改菜单授权不影响采集。关闭 `enabled` 只停止新采集，不删除已有内容，也不停止已落库关联和清理任务。
+900007、900008 和 900010～900013 不覆盖已有采集配置。获准管理员可调用 `GET/PUT /api/v1/admin/request-records/config` 维护采集配置。新列表没有原“记录设置”入口。其他进程每分钟同步采集配置，当前进程通过 API 更新立即生效。修改菜单授权不影响采集。关闭 `enabled` 只停止新采集，不删除已有内容，也不停止已落库关联和清理任务。
 
 每条提问支持从现在保留若干天、指定时间、永久及恢复创建时默认。默认快照来自根请求，后续全局设置变化不改已有提问；所属调用镜像父提问期限。未关联调用已有人为覆盖且与目标提问期限冲突时，不强制覆盖，标记 `retention_conflict`。
 
@@ -79,13 +97,97 @@
 
 - 同时采集最多32轮；持久化队列128事件，正文队列预算32 MiB。
 - 每方向默认文本1 MiB，可设置16 KiB～16 MiB，最多512块；超限标记partial及原因，不静默认为完整。
-- 单调用引用预算512条/64 KiB，超限保留 `link_limit`。
-- 单进程后台归组每秒触发，批次最多50条，默认新版本/旧重试配额40/10，可借用空位；总超时2秒，每条处理超时1秒。单条错误不阻断整批，日志只汇总固定错误分类。
+- 单调用引用最多 512 条、64 KiB，计入引用作用域。工具结果输入超限时，从采集开始就标记 `conflict/link_limit`，避免用残缺来源关联提问。仅输出引用超限不改变已确认的输入归属。
+- 每批最多领取 50 条调用。默认优先未归组的根调用，与其他新版本交错各取 20 条，另留 10 条给旧重试。各类可借用空位。关联和汇总共用 2 秒预算，单项最多 1 秒。当前阶段可用时间不足 100 毫秒时，未开始的任务留到下一批。
+- 到期引用按重试时间从早到晚查找，找到 50 个符合条件的不同调用就停止。已有租约、失效或有新版本的调用不占用这批旧重试候选，同一调用的多条引用也只占一个名额。
+- 每个进程串行执行归组，通常每秒一批。没有处理调用或汇总时改为每 5 秒检查，本进程成功落库会提前唤醒。处理满 50 条调用或 50 个汇总且耗时不超过 500 毫秒时，最多连续处理 3 批。相邻批次开始时间至少相隔 250 毫秒，批间至少休息 100 毫秒。批次失败后休息 2 秒，写入通知不能跳过退避。
+- 根调用归组提交后即可在刷新列表时看到提问。后台每批最多汇总 50 个提问，同一提问在该批内只汇总一次。汇总完成前，计数可能滞后，主调用变更会暂时撤销旧的最终回复。即使没有新调用，重启后也能继续处理已登记的待汇总提问。
+- 冲突来源不能用于新关联。已关联的调用沿同一提问内的实际引用逐级标记冲突。受影响的主回复立即撤销，并从提问的备选回复中排除。原调用仍可按留存策略管理。清理辅助调用时同步登记汇总，更新调用数、工具数和最后事件时间。
+- 已有明确且有效的根提问时，删除或过期的同名冲突主输入不会使其子调用失效。多个工具引用中已确认的删除也不会被其他引用的冲突覆盖。
+- 同名嵌套父调用仍有候选排队时，先等待其归组。候选分属不同提问时标记冲突。若旧回复经辅助调用被后续主调用取代，汇总时撤销旧回复。
+- 同一次归组按数据库事务开始时间判断 24 小时截止点。即使等待锁期间跨过截止点，到期引用仍能由下一批领取。唯一且正在排队的父调用也会预先登记，复验时仍要求调用 ID 相同。
+- 调用开始后 24 小时内等待缺失来源。若积压超过 24 小时，有实际输入块的根调用仍可补建提问。首次处理的续轮、辅助调用须有明确来源，且来源开始时间不晚于截止时间。若截止前已登记来源但当时尚未归组，跨过截止时间后仍可关联同一来源。每个必需引用都要重新核对原调用 ID，缺失、替换、过期或冲突的来源不能补链。
+- 来源仍待归组时，最多再核验两次，分别在 1 分钟和 10 分钟后执行。来源就绪可提前唤醒，多个必需工具来源要等全部就绪。已定案为超时的历史续轮不会因此重新排队。
 - 使用 `FOR UPDATE SKIP LOCKED` 领取，并将 `aggregate_retry_after` 设为当前时间后5秒；正式事务用 `pg_advisory_xact_lock` 协调同一调用，锁父提问后锁调用并重读事实/处理版本。**没有 `aggregate_lease_until` 或 `aggregate_claim_token` 字段。** 已完成任务跳过，未完成任务在短租约过后可重取；缺来源重试按调用年龄退避为2/10/30/60秒，明确来源到达时唤醒。
 
 写库异常、队列满和归组失败不阻断转发，但可能缺少部分记录。进程突然退出可能丢失尚未落库事件；数据库任务恢复只覆盖已保存事实，不是持久消息队列或完整审计保证。状态变化的聚合是异步的，不提供固定时延保证。
 
-`/stats` 为进程内计数，不能据此还原正文或精确量化缺失消息数。正文只按文本渲染，分页读取，不进入浏览器持久缓存；来源变化时清空旧内容重新加载，避免跨版本拼接。
+正文只按文本渲染，分页读取，不进入浏览器持久缓存。来源变化时清空旧内容重新加载，避免跨版本拼接。
+
+### 升级后观察积压
+
+可通过原有的 `GET /api/v1/admin/request-records/stats` 查看。沿用内容记录菜单授权。每个进程启动后独立采样，之后每 30 秒更新一次，每次最多 1 秒。调用接口只读取内存快照，不额外查询数据库。
+
+内容记录列表可见时，每 30 秒刷新一次统计。正常时不显示提示，异常时展示原因、待处理数量和最长等待。统计失效或请求失败时只提示统计不可用，列表仍可操作。切到后台或进入详情时暂停刷新，返回列表后重新获取。
+
+| 字段 | 含义 |
+| --- | --- |
+| `pending_records` | 新版本、等待跨天复验的调用及已到期的重试，按调用去重。普通缺来源等待在退避期间不计入。 |
+| `pending_roots` | 上述调用中尚未归组的根调用数。 |
+| `pending_summaries` | 等待汇总的有效提问数，含失败后暂缓处理的提问。 |
+| `oldest_pending_seconds` | 新版本从更新时间算起，重试从就绪时间算起，汇总从首次进入当前待办算起。取其中最大秒数。无引用重试领取失败后的租约和汇总失败后的退避均不重置等待时长。 |
+| `backlog_sampled_at`、`backlog_stale` | 上次成功采样的 Unix 秒时间戳。未成功采样时为 0。尚无样本、最近一次采样失败或样本超过 60 秒时，`backlog_stale=1`，此时不能认定队列已清空。 |
+| `backlog_alert` | 当前有效快照触发下列任一告警条件时为 1。日志限频不影响页面提示。 |
+| `backlog_growing`、`backlog_stalled` | 分别标识队列连续增长、批次持续出错且汇总无进展。样本失效时三个告警标记均为 0，以 `backlog_stale` 为准。 |
+| `aggregation_failed` | 当前进程归组或汇总出错的批次数，同一批多条失败只计一次。 |
+| `dropped`、`write_failed` | 当前进程的采集丢弃次数和写入、清理失败次数。归组失败已单独计数。 |
+
+三个进程计数在重启时归零，不能据此还原正文或精确量化缺失消息数。多个实例共享数据库时，积压快照不能跨实例相加。
+
+以下任一情况会记录 `归组积压告警`。
+
+- 任一队列连续 3 个采样间隔增长。
+- 最长等待达到 300 秒。即使其他提问持续成功，单条汇总反复失败也能触发这项告警。
+- 连续 3 个采样间隔都有待汇总提问，且本进程每个间隔均有批次出错、没有完成任何汇总。此项用于发现单条提问持续失败、反复退避而队列长度不变的情况。
+
+采样失败单独记录，并中断连续间隔计数。两类日志在每个进程内各自最多每 5 分钟一次，只记录统计值或固定提示。
+
+### 隔离环境持续写入测试
+
+在 `backend` 目录下，将 `REQUEST_TURN_TEST_DSN` 指向名称以 `sub2api_turn_verify_` 开头的专用 PostgreSQL 验证库。测试在独立 schema 中造数，结束时删除该 schema。禁止使用业务库。
+
+```sh
+go test -tags unit,turnload -count=1 -timeout 15m -v ./internal/repository -run '^TestRequestTurnPostgresSustainedLoad$'
+```
+
+测试预置一条已有 7,000 次辅助调用的提问和 18,000 条未处理的辅助调用。通过实际采集队列每 200 毫秒新增一条带最终回复的提问，直到旧调用归组完毕。测试检查旧积压消退前已有新回复可见、最终计数和主回复正确、待处理队列清空、无丢弃和失败，并报告数据库检查耗时和连接池等待。加 `-short` 可将旧积压减至 350 条。
+
+同一隔离环境下，可单独验证新版本与大量到期引用同时积压的情况。
+
+```sh
+go test -tags unit,turnload -count=1 -timeout 3m -v ./internal/repository -run '^TestRequestTurnPostgresMixedBacklog$'
+```
+
+测试生成 33,647 条待处理调用和 38,807 条到期引用，部分调用同时有新版本和到期引用。保留第一批租约，立即领取第二批。检查两批均按 20、20、10 分配且没有重复领取，并验证第二批能完成新提问归组、汇总和旧引用重试。
+
+### 只读查询核对
+
+完成 900013 后可用独立连接间隔执行以下只读统计。示例中的调用统计只看新版本，`/stats` 还包括跨天复验和到期重试。查询不读取正文，末尾会回滚当前事务。示例按上海时区计算「今天」，对照页面时请改为浏览器所在时区。
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL TIME ZONE 'Asia/Shanghai';
+WITH backlog AS (
+  SELECT count(*) AS pending_versions,
+         count(*) FILTER (WHERE call_role='root' AND turn_id IS NULL) AS pending_roots,
+         min(started_at) AS oldest_call_started_at
+  FROM request_records
+  WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+    AND association_state<>'historical' AND data_version>aggregated_version
+), turns AS (
+  SELECT count(*) FILTER (WHERE started_at>=current_date AND started_at<current_date+1) AS turns_today,
+         count(recompute_pending_at) AS pending_summaries,
+         min(coalesce(recompute_waiting_since,recompute_pending_at))
+           FILTER (WHERE recompute_pending_at IS NOT NULL) AS oldest_summary_waiting_since,
+         min(recompute_pending_at) FILTER (WHERE recompute_pending_at<=now()) AS oldest_due_summary_at
+  FROM request_turns
+  WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at>now())
+)
+SELECT * FROM backlog CROSS JOIN turns;
+ROLLBACK;
+```
+
+`pending_versions` 统计有待处理新版本的调用数，包含已领取且尚未处理完的调用。`pending_roots` 是其中未归组的根调用数。两者均不含已处理版本的来源重试。`pending_summaries` 包含退避中的提问，`oldest_summary_waiting_since` 保留最早待办的等待起点，`oldest_due_summary_at` 只看已到执行时间的提问。补建的提问按原始开始日期计入列表，跨天积压应同时查看更早的日期。
 
 ## 兼容与回滚
 

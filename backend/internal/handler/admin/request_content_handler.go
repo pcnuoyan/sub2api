@@ -171,7 +171,7 @@ func (h *RequestContentHandler) GetConfig(c *gin.Context) {
 	response.Success(c, out)
 }
 
-// Stats 只返回当前进程的缺口计数，不包含正文或凭据。
+// Stats 返回当前进程的采集与归组计数、最近的积压快照和告警状态，不包含正文或凭据。
 func (h *RequestContentHandler) Stats(c *gin.Context) {
 	if _, ok := requestContentAdmin(c); !ok {
 		return
