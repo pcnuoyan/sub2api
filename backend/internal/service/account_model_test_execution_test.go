@@ -249,7 +249,7 @@ func TestAccountModelTestBlocksMediaAndMappedAliases(t *testing.T) {
 	}
 }
 
-// TestAccountModelTestAntigravityPrompt 使用内存上游验证中转协议及严格终态，无真实请求。
+// TestAccountModelTestAntigravityPrompt 验证压缩后的中转请求保留用户提示词和输出上限。
 func TestAccountModelTestAntigravityPrompt(t *testing.T) {
 	for _, model := range []string{"gemini-3.1-pro", "claude-sonnet-4-6"} {
 		t.Run(model, func(t *testing.T) {
@@ -261,8 +261,12 @@ func TestAccountModelTestAntigravityPrompt(t *testing.T) {
 			result, err := svc.RunModelTestBackground(context.Background(), 900, model, "unique-user-prompt", "")
 			require.NoError(t, err)
 			require.Equal(t, "success", result.Status, result.ErrorMessage)
-			require.Contains(t, string(upstream.lastBody), "unique-user-prompt")
-			require.Equal(t, int64(accountModelTestMaxOutputTokens), gjson.GetBytes(upstream.lastBody, "request.generationConfig.maxOutputTokens").Int())
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "gzip", upstream.lastReq.Header.Get("Content-Encoding"))
+			body, err := readUpstreamRequestBody(upstream.lastReq)
+			require.NoError(t, err)
+			require.Contains(t, string(body), "unique-user-prompt")
+			require.Equal(t, int64(accountModelTestMaxOutputTokens), gjson.GetBytes(body, "request.generationConfig.maxOutputTokens").Int())
 		})
 	}
 }

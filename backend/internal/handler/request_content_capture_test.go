@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestcontent"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 type contentCaptureTestRepository struct {
@@ -224,5 +226,47 @@ func TestRequestContentWriterObservesOnlyWrittenBytes(t *testing.T) {
 	svc.Stop()
 	if contentTestText(repo.outputs[0]) != "" || repo.finishes[0].CaptureState != "partial" {
 		t.Fatal("unwritten bytes retained")
+	}
+}
+
+// TestRequestContentGatewayErrorEvent 验证采集开启时仍由 Ops 去重，采集只接收实际写出的终态。
+func TestRequestContentGatewayErrorEvent(t *testing.T) {
+	const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	const named = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"busy\"}}\n\n"
+	const fallback = "event: error\n" + `data: {"type":"error","error":{"type":"upstream_error","message":"Upstream request failed"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, prefix        string
+		failWrite, appended bool
+	}{
+		{"已发错误不再补写", named, false, false},
+		{"心跳后补写错误", ping, false, true},
+		{"客户端写入失败", ping, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, EndpointMessages, nil)
+			c.Header("Content-Type", "text/event-stream")
+			client := &contentCompletionTestWriter{ResponseWriter: c.Writer}
+			ops := acquireOpsCaptureWriter(client)
+			defer releaseOpsCaptureWriter(ops)
+			observer := requestcontent.NewObserver("messages", 1024)
+			content := &requestContentWriter{ResponseWriter: ops, session: &contentCaptureSession{observer: observer}}
+			c.Writer = content
+			_, err := c.Writer.WriteString(tc.prefix)
+			require.NoError(t, err)
+			client.fail = tc.failWrite
+
+			require.Equal(t, tc.appended, (&GatewayHandler{}).ensureForwardErrorResponse(c, false))
+			want := tc.prefix
+			if tc.appended {
+				want += fallback
+			}
+			require.Equal(t, want, rec.Body.String())
+			require.Equal(t, 1, strings.Count(string(ops.capturedBytes()), "Upstream request failed"))
+			require.Equal(t, tc.failWrite, content.writeFailed)
+			require.Equal(t, !tc.failWrite, observer.Failed)
+			require.Equal(t, !tc.failWrite, observer.Terminal)
+		})
 	}
 }

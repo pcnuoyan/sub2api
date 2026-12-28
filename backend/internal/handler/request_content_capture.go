@@ -282,13 +282,18 @@ type requestContentWriter struct {
 
 // Write 先透传字节，只观察底层确认写出的部分；不改变 Flush/Hijack 等原有能力。
 func (w *requestContentWriter) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
+	return w.writeTo(w.ResponseWriter, p)
+}
+
+// writeTo 让普通响应与 Ops 去重后的流式错误共用实际写出字节的采集规则。
+func (w *requestContentWriter) writeTo(dst gin.ResponseWriter, p []byte) (int, error) {
+	n, err := dst.Write(p)
 	if err != nil || n < len(p) {
 		w.writeFailed = true
 	}
 	if n > 0 {
 		w.session.mu.Lock()
-		w.session.observer.Feed(p[:n], strings.Contains(w.Header().Get("Content-Type"), "text/event-stream"))
+		w.session.observer.Feed(p[:n], strings.Contains(dst.Header().Get("Content-Type"), "text/event-stream"))
 		w.session.visibleTime()
 		w.session.mu.Unlock()
 	}
